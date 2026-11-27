@@ -1414,6 +1414,9 @@ void InputCommon::update(ExternalFrameGenerationActivity externalFg)
 
         if (std::exchange(lastXefgPaced, xefgPaced) != xefgPaced || overrideChanged)
             apply_sleep_mode(current_tech.get());
+
+        if (current_tech->get_mode() == LowLatencyMode::AntiLag2)
+            static_cast<AntiLag2*>(current_tech.get())->observe_presenter_state(externalFg.generating);
     }
 
     // The output only sleeps while the game's low latency calls drive it
@@ -1426,8 +1429,12 @@ void InputCommon::update(ExternalFrameGenerationActivity externalFg)
         // Vulkan's Reflex has no hooks to limit through, its sleep mode limits without low latency too. It needs the
         // swapchain though, with FSR-FG's swapchain OptiScaler's own limiter takes over in present.
         // The FPS Limiter is only a limiter, it ignores the game's state but can be force disabled.
-        if (mode == LowLatencyMode::AntiLag2 || mode == LowLatencyMode::XeLL || mode == LowLatencyMode::LatencyFlex ||
-            mode == LowLatencyMode::AntiLagVk)
+        if (mode == LowLatencyMode::AntiLag2)
+        {
+            active = AntiLag2ExternalFgPacingController::CanLimitFps(current_tech->is_enabled(), externalFg.generating);
+        }
+        else if (mode == LowLatencyMode::XeLL || mode == LowLatencyMode::LatencyFlex ||
+                 mode == LowLatencyMode::AntiLagVk)
         {
             active = current_tech->is_enabled();
         }
@@ -1486,6 +1493,16 @@ void InputCommon::update(ExternalFrameGenerationActivity externalFg)
         if (current_tech != nullptr)
             apply_sleep_mode(current_tech.get());
     }
+}
+
+bool InputCommon::is_antilag2_pacing_suspended()
+{
+    auto current_tech = currently_active_tech.load();
+    if (current_tech == nullptr || current_tech->get_mode() != LowLatencyMode::AntiLag2)
+        return false;
+
+    return AntiLag2ExternalFgPacingController::ShouldSuspendPacing(current_tech->is_enabled(),
+                                                                   PluginApi::ExternalFrameGeneration().generating);
 }
 
 InputResult InputCommon::mark_present_start(IUnknown* pDevice)

@@ -182,9 +182,268 @@ static void TestExternalFrameGeneration()
     }
 }
 
+static void TestAntiLag2ExternalFgPacing()
+{
+    using Action = AntiLag2ExternalFgPacingController::UpdateAction;
+    using Spot = AntiLag2ExternalFgPacingController::CallSpot;
+    using Claim = ExternalFrameGenerationOwner::ClaimResult;
+
+    // Static policy predicates.
+    CHECK(AntiLag2ExternalFgPacingController::CanLimitFps(true, false));
+    CHECK(!AntiLag2ExternalFgPacingController::CanLimitFps(true, true));
+    CHECK(!AntiLag2ExternalFgPacingController::CanLimitFps(false, false));
+    CHECK(!AntiLag2ExternalFgPacingController::CanLimitFps(false, true));
+    CHECK(AntiLag2ExternalFgPacingController::ShouldSuspendPacing(true, true));
+    CHECK(!AntiLag2ExternalFgPacingController::ShouldSuspendPacing(false, true));
+    CHECK(!AntiLag2ExternalFgPacingController::ShouldSuspendPacing(true, false));
+    CHECK(AntiLag2ExternalFgPacingController::ShouldMarkEndOfFrame(false));
+    CHECK(!AntiLag2ExternalFgPacingController::ShouldMarkEndOfFrame(true));
+    CHECK(AntiLag2ExternalFgPacingController::ShouldForwardAsyncFrameType(false));
+    CHECK(!AntiLag2ExternalFgPacingController::ShouldForwardAsyncFrameType(true));
+
+    // N = 1 (x2, 2 presents/game frame) and N = 3 (x4, 4 presents/game frame):
+    // verifies Anti-Lag 2 sleep count and simulated pacing time per game frame, zero sleeps/driver calls on
+    // the presenter worker thread, single eMode=Off transition on suspend, single INFO log across cycles,
+    // real-only resume, and stale-report (> 500 ms) fallback resume.
+    for (uint32_t generatedCount : { 1u, 3u })
+    {
+        const uint32_t presentsPerGameFrame = generatedCount + 1u;
+        const std::thread::id gameThreadId = std::this_thread::get_id();
+
+        ExternalFrameGenerationState fgState;
+        int plugin = 0;
+        AntiLag2ExternalFgPacingController controller;
+
+        struct MockDriver
+        {
+            std::thread::id expectedGameThread {};
+            bool driverEnabled = false;
+            unsigned int driverMaxFps = 0;
+            uint32_t updateCalls = 0;
+            uint32_t enabledSleepCalls = 0;
+            uint32_t disableDriverCalls = 0;
+            uint32_t markEndOfFrameCalls = 0;
+            uint32_t asyncFrameTypeCalls = 0;
+            uint64_t addedSleepUs = 0;
+            uint32_t logSuspendedInfo = 0;
+            uint32_t logSuspendedDebug = 0;
+            uint32_t logResumedDebug = 0;
+            std::atomic<uint32_t> wrongThreadCalls { 0 };
+
+            void Apply(const AntiLag2ExternalFgPacingController::SleepDecision& d)
+            {
+                if (d.logSuspendedOnce)
+                    ++logSuspendedInfo;
+                if (d.logSuspendedTransition)
+                    ++logSuspendedDebug;
+                if (d.logResumedTransition)
+                    ++logResumedDebug;
+
+                if (d.action == Action::Skip)
+                    return;
+
+                if (std::this_thread::get_id() != expectedGameThread)
+                    wrongThreadCalls.fetch_add(1, std::memory_order_relaxed);
+
+                ++updateCalls;
+                driverEnabled = d.updateEnabled;
+                driverMaxFps = d.updateMaxFps;
+
+                if (d.action == Action::DisableDriver)
+                {
+                    ++disableDriverCalls;
+                    // eMode = 2 (Off) precedes UpdateAntiLagState(nullptr) in AntiLag2DX12::Update -> 0 sleep.
+                }
+                else if (d.action == Action::Pace && d.updateEnabled)
+                {
+                    ++enabledSleepCalls;
+                    addedSleepUs += 12'000;
+                }
+            }
+        } driver;
+        driver.expectedGameThread = gameThreadId;
+
+        auto runGameFrame = [&](bool desiredEnabled, unsigned int maxFps, uint64_t nowMs) {
+            const bool generating = fgState.Activity(nowMs).generating;
+            driver.Apply(controller.OnSleep(desiredEnabled, maxFps, generating));
+            driver.Apply(controller.OnSimulationStart(desiredEnabled, maxFps, generating));
+            if (AntiLag2ExternalFgPacingController::ShouldMarkEndOfFrame(generating))
+                ++driver.markEndOfFrameCalls;
+            if (AntiLag2ExternalFgPacingController::ShouldForwardAsyncFrameType(generating))
+                ++driver.asyncFrameTypeCalls;
+        };
+
+        // Phase A: pre-FG (Waiting / real-only), 10 game frames -> 1 AL2 sleep per game frame.
+        CHECK(fgState.Report(&plugin, "WrongGPU", "Waiting", "Waiting", "DLSS FG", 0.0f, 0.0f, false, 1000) ==
+              Claim::Accepted);
+        for (uint32_t f = 0; f < 10; ++f)
+            runGameFrame(true, 0, 1000 + f * 14);
+        CHECK(driver.enabledSleepCalls == 10);
+        CHECK(driver.updateCalls == 10);
+        CHECK(driver.disableDriverCalls == 0);
+        CHECK(driver.markEndOfFrameCalls == 10);
+        CHECK(driver.addedSleepUs == 120'000);
+        CHECK(driver.driverEnabled);
+        CHECK(!controller.IsSuspended());
+        CHECK(controller.CurrentCallSpot() == Spot::SleepCall);
+        CHECK(driver.logSuspendedInfo == 0);
+
+        // Phase B: external FG generating at N=1 (2x) or N=3 (4x) for 30 game frames while a concurrent
+        // presenter worker presents (N + 1) frames per game frame.
+        const uint32_t genGameFrames = 30;
+        const float baseFps = 70.0f;
+        const float outFps = baseFps * static_cast<float>(presentsPerGameFrame);
+        CHECK(fgState.Report(&plugin, "WrongGPU", "Generating", "Generating", "DLSS FG", outFps, baseFps, true, 2000) ==
+              Claim::Accepted);
+
+        std::atomic<uint32_t> presenterPresents { 0 };
+        std::atomic<uint32_t> presenterAllowedLimitFps { 0 };
+        std::atomic<bool> presenterReady { false };
+
+        std::thread presenterWorker([&]() {
+            presenterReady.store(true, std::memory_order_release);
+            for (uint32_t p = 0; p < genGameFrames * presentsPerGameFrame; ++p)
+            {
+                const uint64_t nowMs = 2000 + (p / presentsPerGameFrame) * 14;
+                const auto act = fgState.Activity(nowMs);
+                // Mirror InputCommon::update() on the presenter thread: observe state & query limiter only,
+                // never invoke Anti-Lag 2 driver updates or sleeps.
+                controller.ObservePresenterState(true, act.generating);
+                if (AntiLag2ExternalFgPacingController::CanLimitFps(true, act.generating))
+                    presenterAllowedLimitFps.fetch_add(1, std::memory_order_relaxed);
+                presenterPresents.fetch_add(1, std::memory_order_relaxed);
+                if ((p & 3u) == 0u)
+                    std::this_thread::yield();
+            }
+        });
+
+        while (!presenterReady.load(std::memory_order_acquire))
+            std::this_thread::yield();
+
+        const uint32_t updatesBeforeGen = driver.updateCalls;
+        const uint32_t sleepsBeforeGen = driver.enabledSleepCalls;
+        const uint32_t marksBeforeGen = driver.markEndOfFrameCalls;
+        const uint32_t asyncBeforeGen = driver.asyncFrameTypeCalls;
+        const uint64_t sleepUsBeforeGen = driver.addedSleepUs;
+
+        for (uint32_t f = 0; f < genGameFrames; ++f)
+        {
+            const uint64_t nowMs = 2000 + f * 14; // 2000..2406: fresh against report at t=2000
+            runGameFrame(true, 0, nowMs);
+            if ((f & 3u) == 0u)
+                std::this_thread::yield();
+        }
+        presenterWorker.join();
+
+        // Keep refreshing past the 500 ms window (t=2450 -> 2850): stays suspended with zero extra driver calls.
+        CHECK(fgState.Report(&plugin, "WrongGPU", "Generating", "Generating", "DLSS FG", outFps, baseFps, true, 2450) ==
+              Claim::Accepted);
+        for (uint32_t f = 0; f < 10; ++f)
+            runGameFrame(true, 0, 2450 + f * 40);
+
+        CHECK(presenterPresents.load() == genGameFrames * presentsPerGameFrame);
+        CHECK(presenterAllowedLimitFps.load() == 0);
+        CHECK(driver.wrongThreadCalls.load() == 0);
+        // Exactly one DisableDriver update on the first generating frame, zero on frames 2..30.
+        CHECK(driver.updateCalls - updatesBeforeGen == 1);
+        CHECK(driver.disableDriverCalls == 1);
+        CHECK(driver.enabledSleepCalls == sleepsBeforeGen);
+        CHECK(driver.addedSleepUs == sleepUsBeforeGen);
+        CHECK(driver.markEndOfFrameCalls == marksBeforeGen);
+        CHECK(driver.asyncFrameTypeCalls == asyncBeforeGen);
+        CHECK(!driver.driverEnabled && driver.driverMaxFps == 0);
+        CHECK(controller.IsSuspended());
+        CHECK(controller.CurrentCallSpot() == Spot::SleepCall);
+        CHECK(driver.logSuspendedInfo == 1);
+        CHECK(driver.logSuspendedDebug == 0);
+
+        // Phase C: real-only transition immediately restores 1 sleep/game frame without double-sleeping.
+        CHECK(fgState.Report(&plugin, "WrongGPU", "Real only", "Real only", "DLSS FG", 0.0f, 0.0f, false, 3000) ==
+              Claim::Accepted);
+        for (uint32_t f = 0; f < 5; ++f)
+            runGameFrame(true, 0, 3000 + f * 14);
+        CHECK(driver.enabledSleepCalls == sleepsBeforeGen + 5);
+        CHECK(driver.markEndOfFrameCalls == marksBeforeGen + 5);
+        CHECK(driver.driverEnabled);
+        CHECK(!controller.IsSuspended());
+        CHECK(controller.CurrentCallSpot() == Spot::SleepCall);
+        CHECK(driver.logResumedDebug == 1);
+
+        // Phase D: second generating burst logs at DEBUG only (INFO logged once), then stale report (> 500 ms)
+        // automatically restores Anti-Lag 2 pacing.
+        CHECK(fgState.Report(&plugin, "WrongGPU", "Generating", "Generating", "DLSS FG", outFps, baseFps, true, 5000) ==
+              Claim::Accepted);
+        const uint32_t sleepsBeforeBurst2 = driver.enabledSleepCalls;
+        const uint32_t updatesBeforeBurst2 = driver.updateCalls;
+        for (uint32_t f = 0; f < 8; ++f)
+            runGameFrame(true, 0, 5000 + f * 50); // fresh: 5000..5350 <= 5500
+        CHECK(driver.updateCalls - updatesBeforeBurst2 == 1);
+        CHECK(driver.disableDriverCalls == 2);
+        CHECK(driver.enabledSleepCalls == sleepsBeforeBurst2);
+        CHECK(controller.IsSuspended());
+        CHECK(driver.logSuspendedInfo == 1);
+        CHECK(driver.logSuspendedDebug == 1);
+
+        // Stale (> 500 ms since report at t=5000): Activity(5501).generating == false -> resumes immediately.
+        for (uint32_t f = 0; f < 5; ++f)
+            runGameFrame(true, 0, 5501 + f * 14);
+        CHECK(driver.enabledSleepCalls == sleepsBeforeBurst2 + 5);
+        CHECK(driver.driverEnabled);
+        CHECK(!controller.IsSuspended());
+        CHECK(driver.logResumedDebug == 2);
+    }
+
+    // Fallback gate details: disabled state never logs suspend, FPS cap clears on suspend and restores on resume,
+    // and SimulationStart call spot suspends/resumes cleanly.
+    {
+        AntiLag2ExternalFgPacingController ctrl;
+        // User/game disabled while generating: no driver call, no suspend flag or log.
+        auto d = ctrl.OnSleep(false, 0, true);
+        CHECK(d.action == Action::Skip && !d.logSuspendedOnce && !ctrl.IsSuspended());
+
+        // User turns Reflex ON (or ForceEnable) while generating: enters suspended state, logs once, driver stays off.
+        d = ctrl.OnSleep(true, 120, true);
+        CHECK(d.action == Action::Skip && d.logSuspendedOnce && ctrl.IsSuspended() && !ctrl.DriverActive());
+
+        // Generating stops -> restores enabled + maxFps = 120.
+        d = ctrl.OnSleep(true, 120, false);
+        CHECK(d.action == Action::Pace && d.updateEnabled && d.updateMaxFps == 120 && d.logResumedTransition);
+        CHECK(!ctrl.IsSuspended() && ctrl.DriverActive());
+
+        // Generating resumes -> clears both enabled and maxFps in one DisableDriver call, then skips.
+        d = ctrl.OnSleep(true, 120, true);
+        CHECK(d.action == Action::DisableDriver && !d.updateEnabled && d.updateMaxFps == 0 && !d.logSuspendedOnce &&
+              d.logSuspendedTransition);
+        d = ctrl.OnSleep(true, 120, true);
+        CHECK(d.action == Action::Skip && !d.logSuspendedOnce && !d.logSuspendedTransition);
+    }
+
+    // SimulationStart-only input (no Sleep calls): switches after 20 frames, suspends/resumes cleanly.
+    {
+        AntiLag2ExternalFgPacingController ctrl;
+        uint32_t paced = 0;
+        for (uint32_t f = 0; f < 25; ++f)
+        {
+            auto d = ctrl.OnSimulationStart(true, 0, false);
+            if (d.action == Action::Pace && d.updateEnabled)
+                ++paced;
+        }
+        CHECK(paced == 5 && ctrl.CurrentCallSpot() == Spot::SimulationStart);
+
+        auto d = ctrl.OnSimulationStart(true, 0, true);
+        CHECK(d.action == Action::DisableDriver && !d.updateEnabled && d.logSuspendedOnce && ctrl.IsSuspended());
+        d = ctrl.OnSimulationStart(true, 0, true);
+        CHECK(d.action == Action::Skip && ctrl.IsSuspended());
+        d = ctrl.OnSimulationStart(true, 0, false);
+        CHECK(d.action == Action::Pace && d.updateEnabled && d.logResumedTransition && !ctrl.IsSuspended());
+        CHECK(ctrl.CurrentCallSpot() == Spot::SimulationStart);
+    }
+}
+
 int main()
 {
     TestExternalFrameGeneration();
+    TestAntiLag2ExternalFgPacing();
     // 1: this model runs from now on: recreate, also when the entry was already selected
     auto a = OnVersionSelected(2, 2, 1);
     CHECK(a.setIndex && a.recreate && !a.notSaved);

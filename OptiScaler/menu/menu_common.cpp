@@ -4500,6 +4500,12 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
         ImGui::Text("FG Output: %s", external.name.c_str());
         if (!external.text.empty())
             ShowTooltip(external.text.c_str());
+        if (InputCommon::is_antilag2_pacing_suspended())
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, StatusWarn());
+            ImGui::TextWrapped("FSR Anti-Lag 2.0 pacing is paused while %s is generating.", external.name.c_str());
+            ImGui::PopStyleColor();
+        }
         ImGui::TextDisabled("Restart the game to change the FG provider.");
         return;
     }
@@ -6838,11 +6844,16 @@ void MenuCommon::RenderFramerateSettings(RenderMenuContext& ctx)
 
         static std::string currentMethod {};
         const LowLatencyMode activeOutput = InputCommon::active_output();
+        const bool al2PausedForExternalFg = InputCommon::is_antilag2_pacing_suspended();
 
         // The Reflex output limits through the driver's Reflex
         if (state.reflexLimitsFps)
         {
             currentMethod = "Reflex";
+        }
+        else if (al2PausedForExternalFg)
+        {
+            currentMethod = "FSR Anti-Lag 2.0 (Paused)";
         }
         else if (InputCommon::can_limit_fps())
         {
@@ -6889,7 +6900,15 @@ void MenuCommon::RenderFramerateSettings(RenderMenuContext& ctx)
         float fpsSliderMax = (float) std::max(200, refreshRate);
         ImGui::SliderFloat("FPS Limit", &_limitFps, 0, fpsSliderMax, "%.0f");
 
-        if (ctx.pluginFrameGen.generating && !state.reflexLimitsFps && !InputCommon::can_limit_fps())
+        if (al2PausedForExternalFg)
+        {
+            const char* fgName =
+                ctx.pluginFrameGen.name.empty() ? "External frame generation" : ctx.pluginFrameGen.name.c_str();
+            ImGui::PushStyleColor(ImGuiCol_Text, StatusWarn());
+            ImGui::TextWrapped("%s is generating. FSR Anti-Lag 2.0 pacing and FPS limiting are paused.", fgName);
+            ImGui::PopStyleColor();
+        }
+        else if (ctx.pluginFrameGen.generating && !state.reflexLimitsFps && !InputCommon::can_limit_fps())
             ImGui::TextDisabled("%s is pacing the output. OptiScaler's fallback FPS limit is paused.",
                                 ctx.pluginFrameGen.name.c_str());
 
@@ -6982,6 +7001,7 @@ void MenuCommon::RenderLowLatencySettings(RenderMenuContext& ctx)
 
     LowLatencyInput activeInput {};
     LowLatencyMode activeOutput {};
+    const bool al2PausedForExternalFg = InputCommon::is_antilag2_pacing_suspended();
 
     if (ImGui::BeginTable("lowLatencyActive", 2, ImGuiTableFlags_SizingStretchSame))
     {
@@ -6993,7 +7013,8 @@ void MenuCommon::RenderLowLatencySettings(RenderMenuContext& ctx)
 
         ImGui::TableNextColumn();
 
-        ImGui::Text("Active output: %s", GetMenuOptionLabel(lowLatencyOutput, activeOutput).c_str());
+        ImGui::Text("Active output: %s%s", GetMenuOptionLabel(lowLatencyOutput, activeOutput).c_str(),
+                    al2PausedForExternalFg ? " (Paused)" : "");
 
         ImGui::EndTable();
     }
@@ -7121,6 +7142,15 @@ void MenuCommon::RenderLowLatencySettings(RenderMenuContext& ctx)
             config->LowLatencyOutput = selectedOutput;
 
         ImGui::EndTable();
+    }
+
+    if (al2PausedForExternalFg)
+    {
+        const char* fgName =
+            ctx.pluginFrameGen.name.empty() ? "external frame generation" : ctx.pluginFrameGen.name.c_str();
+        ImGui::PushStyleColor(ImGuiCol_Text, StatusWarn());
+        ImGui::TextWrapped("FSR Anti-Lag 2.0 pacing is paused while %s is generating.", fgName);
+        ImGui::PopStyleColor();
     }
 
     if (InputCommon::xefg_output_change_pending())

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -321,4 +322,180 @@ class ExternalFrameGenerationState
     ExternalFrameGenerationReport _report;
     uint64_t _reportedAt = 0;
     ExternalFrameGenerationRatioFilter _ratioFilter;
+};
+
+// Coordinates Anti-Lag 2 call-spot tracking and sleep-pacing suspension while an external frame-generation
+// plugin is actively generating. Under Plugin API v6 the host does not receive per-present real/interpolated
+// tags from the external presenter worker, so untyped generated presents corrupt amdxc64's Anti-Lag 2 pacing
+// model. While a fresh external report says generating:
+//   - On the game thread, transitions the Anti-Lag 2 driver state once to disabled (eMode = Off, maxFPS = 0)
+//     if it was previously enabled, then skips subsequent Anti-Lag 2 Update calls (0 driver sleeps).
+//   - Skips MarkEndOfFrameRendering and async frame-type updates while generating.
+//   - Keeps CallSpot frame counters synchronized across suspend/resume so resuming never flips call spots
+//     or double-sleeps.
+//   - Never invokes Anti-Lag 2 driver updates from the presenter worker thread.
+class AntiLag2ExternalFgPacingController
+{
+  public:
+    enum class CallSpot : uint8_t
+    {
+        SleepCall = 0,
+        SimulationStart = 1,
+    };
+
+    enum class UpdateAction : uint8_t
+    {
+        Skip = 0,          // Do not invoke AntiLag2::Update
+        DisableDriver = 1, // Invoke AntiLag2::Update(ctx, false, 0) once on the game thread to clear eMode=On
+        Pace = 2,          // Invoke AntiLag2::Update(ctx, updateEnabled, updateMaxFps) on the game thread
+    };
+
+    struct SleepDecision
+    {
+        UpdateAction action = UpdateAction::Skip;
+        bool updateEnabled = false;
+        unsigned int updateMaxFps = 0;
+        bool logSuspendedOnce = false;
+        bool logSuspendedTransition = false;
+        bool logResumedTransition = false;
+    };
+
+    static constexpr uint64_t kCallSpotSwitchThreshold = 20;
+
+    static bool CanLimitFps(bool desiredEnabled, bool externalFgGenerating)
+    {
+        return desiredEnabled && !externalFgGenerating;
+    }
+
+    static bool ShouldSuspendPacing(bool desiredEnabled, bool externalFgGenerating)
+    {
+        return desiredEnabled && externalFgGenerating;
+    }
+
+    static bool ShouldMarkEndOfFrame(bool externalFgGenerating) { return !externalFgGenerating; }
+
+    static bool ShouldForwardAsyncFrameType(bool externalFgGenerating) { return !externalFgGenerating; }
+
+    SleepDecision OnSleep(bool desiredEnabled, unsigned int desiredMaxFps, bool externalFgGenerating)
+    {
+        _lastSleepFramecount = _simulationFramecount;
+
+        // Inputs that only sleep (OptiScaler's present markers) never send a simulation start to switch with.
+        if (_simulationFramecount == 0)
+            _currentCallSpot = CallSpot::SleepCall;
+
+        if (_currentCallSpot == CallSpot::SleepCall)
+            return EvaluatePacing(desiredEnabled, desiredMaxFps, externalFgGenerating);
+
+        return {};
+    }
+
+    SleepDecision OnSimulationStart(bool desiredEnabled, unsigned int desiredMaxFps, bool externalFgGenerating)
+    {
+        ++_simulationFramecount;
+
+        if (_lastSleepFramecount + kCallSpotSwitchThreshold < _simulationFramecount)
+            _currentCallSpot = CallSpot::SimulationStart;
+        else
+            _currentCallSpot = CallSpot::SleepCall;
+
+        if (_currentCallSpot == CallSpot::SimulationStart)
+            return EvaluatePacing(desiredEnabled, desiredMaxFps, externalFgGenerating);
+
+        return {};
+    }
+
+    // Presenter-thread observation hook: updates only the lock-free suspended indicator and NEVER invokes
+    // Anti-Lag 2 driver updates or sleeps.
+    void ObservePresenterState(bool desiredEnabled, bool externalFgGenerating)
+    {
+        _suspended.store(ShouldSuspendPacing(desiredEnabled, externalFgGenerating), std::memory_order_release);
+    }
+
+    bool IsSuspended() const { return _suspended.load(std::memory_order_acquire); }
+
+    CallSpot CurrentCallSpot() const { return _currentCallSpot; }
+
+    bool DriverActive() const { return _driverEnabled || _driverMaxFps != 0; }
+
+    void Reset()
+    {
+        _lastSleepFramecount = 0;
+        _simulationFramecount = 0;
+        _currentCallSpot = CallSpot::SimulationStart;
+        _driverEnabled = false;
+        _driverMaxFps = 0;
+        _wasSuspendedOnGameThread = false;
+        _loggedSuspendedOnce = false;
+        _suspended.store(false, std::memory_order_release);
+    }
+
+  private:
+    SleepDecision EvaluatePacing(bool desiredEnabled, unsigned int desiredMaxFps, bool externalFgGenerating)
+    {
+        SleepDecision decision {};
+
+        if (externalFgGenerating)
+        {
+            const bool nowSuspended = desiredEnabled;
+            _suspended.store(nowSuspended, std::memory_order_release);
+
+            if (nowSuspended && !_wasSuspendedOnGameThread)
+            {
+                _wasSuspendedOnGameThread = true;
+                if (!_loggedSuspendedOnce)
+                {
+                    _loggedSuspendedOnce = true;
+                    decision.logSuspendedOnce = true;
+                }
+                else
+                {
+                    decision.logSuspendedTransition = true;
+                }
+            }
+            else if (!nowSuspended)
+            {
+                _wasSuspendedOnGameThread = false;
+            }
+
+            if (_driverEnabled || _driverMaxFps != 0)
+            {
+                _driverEnabled = false;
+                _driverMaxFps = 0;
+                decision.action = UpdateAction::DisableDriver;
+                decision.updateEnabled = false;
+                decision.updateMaxFps = 0;
+            }
+            else
+            {
+                decision.action = UpdateAction::Skip;
+            }
+
+            return decision;
+        }
+
+        _suspended.store(false, std::memory_order_release);
+        if (_wasSuspendedOnGameThread)
+        {
+            _wasSuspendedOnGameThread = false;
+            if (desiredEnabled)
+                decision.logResumedTransition = true;
+        }
+
+        _driverEnabled = desiredEnabled;
+        _driverMaxFps = desiredMaxFps;
+        decision.action = UpdateAction::Pace;
+        decision.updateEnabled = desiredEnabled;
+        decision.updateMaxFps = desiredMaxFps;
+        return decision;
+    }
+
+    uint64_t _lastSleepFramecount = 0;
+    uint64_t _simulationFramecount = 0;
+    CallSpot _currentCallSpot = CallSpot::SimulationStart;
+    bool _driverEnabled = false;
+    unsigned int _driverMaxFps = 0;
+    bool _wasSuspendedOnGameThread = false;
+    bool _loggedSuspendedOnce = false;
+    std::atomic<bool> _suspended { false };
 };
