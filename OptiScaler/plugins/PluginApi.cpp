@@ -41,9 +41,7 @@ std::vector<std::shared_ptr<PluginTab>> _frameGenSections;
 std::mutex _mutex;
 
 std::mutex _frameGenMutex;
-std::atomic<bool> _externalFrameGen{ false };
-bool _nativeFrameGen = false;
-OptiPlugin* _frameGenPlugin = nullptr;
+ExternalFrameGenerationOwner _frameGenOwner;
 PluginApi::FrameGenerationReport _frameGenReport;
 ULONGLONG _frameGenReportedAt = 0;
 
@@ -267,27 +265,27 @@ bool Api_ReportFrameGeneration(OptiPlugin* plugin, const char* name, const char*
     std::lock_guard<std::mutex> lock(_frameGenMutex);
     if (name == nullptr || *name == '\0')
     {
-        if (_frameGenPlugin != plugin)
+        if (!_frameGenOwner.Release(plugin))
             return false;
-        _frameGenReport.state = "Off";
-        _frameGenReport.text.clear();
-        _frameGenReport.displayedFps = 0.0f;
-        _frameGenReport.baseFps = 0.0f;
-        _frameGenReport.generating = false;
+        _frameGenReport = {};
+        _frameGenReportedAt = 0;
         return true;
     }
 
-    if (_nativeFrameGen || (_frameGenPlugin != nullptr && _frameGenPlugin != plugin))
-        return false;
-
+    // Construct the report before acquiring ownership so allocation failure leaves ownership unchanged.
     const auto validRate = [](float rate) {
         return rate > 0.0f && rate <= std::numeric_limits<float>::max() ? rate : 0.0f;
     };
-    _frameGenReport = { name, state != nullptr ? state : "", text != nullptr ? text : "",
+    PluginApi::FrameGenerationReport report = { name, state != nullptr ? state : "", text != nullptr ? text : "",
                         input != nullptr ? input : "", validRate(displayedFps), validRate(baseFps), generating };
+    const auto claim = _frameGenOwner.Claim(plugin);
+    if (claim == ExternalFrameGenerationOwner::ClaimResult::SwapChainStarted)
+        LOG_WARN("[{}] External FG claim declined because swap-chain creation has already started", plugin->name);
+    if (claim != ExternalFrameGenerationOwner::ClaimResult::Accepted)
+        return false;
+
+    _frameGenReport = std::move(report);
     _frameGenReportedAt = GetTickCount64();
-    _frameGenPlugin = plugin;
-    _externalFrameGen.store(true, std::memory_order_release);
     return true;
 }
 
@@ -963,11 +961,11 @@ void PluginApi::InitPlugin(HMODULE module, PFN_OptiPluginInit init, const std::f
     else
         LOG_INFO("[{}] Declined the plugin API", plugin->name);
 
+    Api_ReportFrameGeneration(plugin, nullptr, nullptr, nullptr, nullptr, 0.0f, 0.0f, false);
     std::lock_guard<std::mutex> lock(_mutex);
     std::erase_if(_tabs, [plugin](const auto& tab) { return tab->plugin == plugin; });
     std::erase_if(_cards, [plugin](const auto& card) { return card->plugin == plugin; });
     std::erase_if(_frameGenSections, [plugin](const auto& section) { return section->plugin == plugin; });
-    Api_ReportFrameGeneration(plugin, nullptr, nullptr, nullptr, nullptr, 0.0f, 0.0f, false);
 }
 
 std::vector<PluginApi::TabInfo> PluginApi::GetTabs()
@@ -1013,25 +1011,37 @@ bool PluginApi::DrawCustomCards(float menuScale, ImVec4 (*colorMap)(const ImVec4
     return !cards.empty();
 }
 
+ExternalFrameGenerationActivity PluginApi::ExternalFrameGeneration()
+{
+    std::lock_guard<std::mutex> lock(_frameGenMutex);
+    return ExternalFrameGenerationActivity::FromReport(
+        _frameGenReport.generating && IsExternalFrameGenerationFresh(_frameGenReportedAt, GetTickCount64()),
+        _frameGenReport.displayedFps, _frameGenReport.baseFps);
+}
+
 bool PluginApi::HasExternalFrameGeneration()
 {
-    return _externalFrameGen.load(std::memory_order_acquire);
+    std::lock_guard<std::mutex> lock(_frameGenMutex);
+    return _frameGenOwner.HasPlugin();
 }
 
 bool PluginApi::ReserveNativeFrameGeneration()
 {
     std::lock_guard<std::mutex> lock(_frameGenMutex);
-    if (_frameGenPlugin != nullptr)
-        return false;
-    _nativeFrameGen = true;
-    return true;
+    return _frameGenOwner.ReserveNative();
+}
+
+void PluginApi::NoteSwapChainCreation()
+{
+    std::lock_guard<std::mutex> lock(_frameGenMutex);
+    _frameGenOwner.NoteSwapChainCreation();
 }
 
 PluginApi::FrameGenerationReport PluginApi::ReportedFrameGeneration()
 {
     std::lock_guard<std::mutex> lock(_frameGenMutex);
     auto report = _frameGenReport;
-    if (GetTickCount64() - _frameGenReportedAt > 500)
+    if (!IsExternalFrameGenerationFresh(_frameGenReportedAt, GetTickCount64()))
     {
         report.displayedFps = 0.0f;
         report.baseFps = 0.0f;

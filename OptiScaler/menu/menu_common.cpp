@@ -818,7 +818,7 @@ void MenuCommon::ShowTooltip(const char* tip)
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
     {
         ImGui::BeginTooltip();
-        ImGui::Text(tip);
+        ImGui::TextUnformatted(tip);
         ImGui::EndTooltip();
     }
 }
@@ -2262,12 +2262,9 @@ void MenuCommon::UpdateRenderTiming(RenderMenuContext& ctx)
         frameRate = 1000.0 / frameTime;
     }
 
-    if (PluginApi::HasExternalFrameGeneration())
-        ctx.pluginFrameGen = PluginApi::ReportedFrameGeneration();
+    ctx.pluginFrameGen = PluginApi::ReportedFrameGeneration();
 
-    ctx.fgOutputFrameTimeMs = ctx.pluginFrameGen.displayedFps > 0.0f
-                                  ? 1000.0 / ctx.pluginFrameGen.displayedFps
-                                  : fgOutputPresentRate.FrameTime(now);
+    ctx.fgOutputFrameTimeMs = fgOutputPresentRate.FrameTime(now);
     if (ctx.fgOutputFrameTimeMs > 0.0)
     {
         frameTime = ctx.fgOutputFrameTimeMs;
@@ -6892,6 +6889,10 @@ void MenuCommon::RenderFramerateSettings(RenderMenuContext& ctx)
         float fpsSliderMax = (float) std::max(200, refreshRate);
         ImGui::SliderFloat("FPS Limit", &_limitFps, 0, fpsSliderMax, "%.0f");
 
+        if (ctx.pluginFrameGen.generating && !state.reflexLimitsFps && !InputCommon::can_limit_fps())
+            ImGui::TextDisabled("%s is pacing the output. OptiScaler's fallback FPS limit is paused.",
+                                ctx.pluginFrameGen.name.c_str());
+
         if (ImGui::Button("Apply Limit"))
         {
             config->FramerateLimit = _limitFps;
@@ -9983,7 +9984,11 @@ void MenuCommon::RenderMainMenuTabs(RenderMenuContext& ctx)
 
         if (!ctx.pluginFrameGen.name.empty())
         {
-            ImGui::TextColored(StatusOk(), "%s %s", ctx.pluginFrameGen.name.c_str(), ctx.pluginFrameGen.state.c_str());
+            const auto& report = ctx.pluginFrameGen;
+            const auto color = report.generating ? StatusOk()
+                               : report.state == "Real only" ? StatusWarn()
+                                                            : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+            ImGui::TextColored(color, "%s %s", report.name.c_str(), report.state.c_str());
             if (!ctx.pluginFrameGen.text.empty())
                 ShowTooltip(ctx.pluginFrameGen.text.c_str());
         }

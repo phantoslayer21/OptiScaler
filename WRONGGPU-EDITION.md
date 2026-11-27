@@ -47,9 +47,12 @@ This branch is OptiScaler with a few changes for the WrongGPU upscaler. It is bu
    `ReportFrameGeneration`. Its input and output appear in the Frame Gen tab, its state appears in the sidebar,
    and the FPS overlay shows its output and base rates when available. Active status and rates expire when updates
    stop. Configured native FG reserves the host first. A plugin can export `OptiPluginPrepareASI` to defer hook
-   installation until `OptiPluginInit` can claim the output. Ownership lasts until the game restarts. The external
-   owner paces its output. OptiScaler skips the swap-chain FPS limiter, synthetic game-FG present markers and
-   native upscaler timer reads on that present queue. Upscalers can still report their own timings.
+   installation until `OptiPluginInit` can claim the output before swap-chain creation. A plugin can release
+   its claim. The host also releases it if plugin initialization fails or declines. While a fresh report shows
+   generated output, the external owner paces output and OptiScaler pauses its swap-chain FPS limiter.
+   Low-latency limiters apply the configured cap to output FPS using the reported output-to-base ratio.
+   OptiScaler skips synthetic game-FG present markers and native upscaler GPU timing reads on the external
+   presenter queue while it generates. Upscalers can still report their own GPU timings.
    `RegisterFrameGenSection` adds controls below the Frame Gen tab's input and output rows with the existing
    plugin widgets.
 

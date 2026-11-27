@@ -1,6 +1,7 @@
 #pragma once
 
 #include "SysUtils.h"
+#include "ExternalFrameGeneration.h"
 
 #include "../../plugin_sdk/optiscaler_plugin.h"
 
@@ -39,7 +40,9 @@ class PluginApi
     };
 
     static FrameGenerationReport ReportedFrameGeneration();
+    static ExternalFrameGenerationActivity ExternalFrameGeneration();
     static bool HasExternalFrameGeneration();
+    static void NoteSwapChainCreation();
     // Native FG keeps its reservation for the process because its swapchain can be recreated.
     static bool ReserveNativeFrameGeneration();
     static void DrawFrameGenSections(float menuScale, ImVec4 (*colorMap)(const ImVec4&));

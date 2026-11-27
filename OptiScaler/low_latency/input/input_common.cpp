@@ -1237,7 +1237,7 @@ bool InputCommon::dlssg_types_presents()
 {
     auto fgOutput = State::Instance().activeFgOutput;
 
-    return !PluginApi::HasExternalFrameGeneration() && activeOutput == LowLatencyMode::AntiLag2 &&
+    return !PluginApi::ExternalFrameGeneration().generating && activeOutput == LowLatencyMode::AntiLag2 &&
            fgOutput != FGOutput::FSRFG && fgOutput != FGOutput::XeFG &&
            State::Instance().dlssgDetectedInterpolationCount > 0;
 }
@@ -1355,7 +1355,7 @@ void InputCommon::apply_sleep_mode(LowLatencyTech* tech)
     tech->set_sleep_mode(&sleepMode);
 }
 
-void InputCommon::update()
+void InputCommon::update(ExternalFrameGenerationActivity externalFg)
 {
     auto& state = State::Instance();
     auto current_tech = currently_active_tech.load();
@@ -1376,7 +1376,7 @@ void InputCommon::update()
             activeOutput = LowLatencyMode::None;
         }
 
-        limits_fps = InputXeLL::LimitFps(fpsLimit > 0.0f ? static_cast<uint32_t>(std::round(1'000'000 / fpsLimit)) : 0);
+        limits_fps = InputXeLL::LimitFps(externalFg.BaseIntervalUs(fpsLimit));
         return;
     }
 
@@ -1418,7 +1418,7 @@ void InputCommon::update()
 
     // The output only sleeps while the game's low latency calls drive it
     if (current_tech != nullptr && !state.reflexLimitsFps && activeInput != LowLatencyInput::None &&
-        ++presents_without_input <= 20)
+        ++presents_without_input <= 20 * externalFg.PresentsPerBase())
     {
         auto mode = current_tech->get_mode();
 
@@ -1446,7 +1446,7 @@ void InputCommon::update()
 
     if (active && fpsLimit > 0.0f)
     {
-        interval = static_cast<uint32_t>(std::round(1'000'000 / fpsLimit));
+        interval = externalFg.BaseIntervalUs(fpsLimit);
 
         // The limit is for the presented frames, the output limits the game's. XeFG paces through XeLL, which knows
         // about its generated frames. The game's own DLSSG reports its count through the NGX evaluate.
@@ -1458,9 +1458,9 @@ void InputCommon::update()
         bool driverCountsFg = fgActive && activeOutput == LowLatencyMode::Reflex && output_api == API::Vulkan &&
                               vkFg != nullptr && vkFg->OwnsSwapchain(VulkanHooks::LowLatencySwapchain());
 
-        if (xefg_paced() || driverCountsFg)
+        if (externalFg.generating || xefg_paced() || driverCountsFg)
         {
-            // XeLL already counts XeFG's generated frames, the driver DLSSG's
+            // External FG is already scaled. XeLL counts XeFG frames and the driver counts DLSSG frames.
         }
         else if (fgActive)
         {

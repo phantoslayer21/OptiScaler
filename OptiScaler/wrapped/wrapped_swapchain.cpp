@@ -271,7 +271,8 @@ void ReportD3D12LiveObjects(ID3D12Device* device)
 #endif
 
 static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags,
-                            const DXGI_PRESENT_PARAMETERS* pPresentParameters, IUnknown* pDevice, HWND hWnd, bool isUWP)
+                            const DXGI_PRESENT_PARAMETERS* pPresentParameters, IUnknown* pDevice, HWND hWnd, bool isUWP,
+                            ExternalFrameGenerationActivity externalFg)
 {
     if (State::Instance().isShuttingDown)
     {
@@ -368,14 +369,14 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
 
     auto fg = State::Instance().currentFG;
     if (willPresent && fg != nullptr)
-        ReflexHooks::update(fg->IsActive(), false);
+        ReflexHooks::update(fg->IsActive(), false, externalFg);
     else
-        ReflexHooks::update(false, false);
+        ReflexHooks::update(false, false, externalFg);
 
-    InputCommon::update();
+    InputCommon::update(externalFg);
 
     // External FG presents on its own queue and thread. Leave the game's upscaler queries alone here.
-    if (!PluginApi::HasExternalFrameGeneration() && willPresent && (fg == nullptr || !fg->IsActive() || fg->IsPaused()))
+    if (!externalFg.generating && willPresent && (fg == nullptr || !fg->IsActive() || fg->IsPaused()))
     {
         if (auto currentFeature = State::Instance().currentFeature; currentFeature != nullptr)
         {
@@ -430,7 +431,7 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
     }
 
     // Fallback when FGPresent is not hooked for V-sync
-    if (willPresent && Config::Instance()->ForceVsync.has_value())
+    if (willPresent && Config::Instance()->ForceVsync.has_value() && !PluginApi::HasExternalFrameGeneration())
     {
         LOG_DEBUG("ForceVsync: {}, VsyncInterval: {}, SCAllowTearing: {}, realExclusiveFullscreen: {}",
                   Config::Instance()->ForceVsync.value(), Config::Instance()->VsyncInterval.value_or_default(),
@@ -469,7 +470,9 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         // Tick feature to let it know if it's frozen
         if (auto currentFeature = State::Instance().currentFeature; currentFeature != nullptr)
         {
-            if (auto currentFg = State::Instance().currentFG; currentFg != nullptr)
+            if (externalFg.generating)
+                currentFeature->TickFrozenCheck(externalFg.PresentsPerBase());
+            else if (auto currentFg = State::Instance().currentFG; currentFg != nullptr)
                 currentFeature->TickFrozenCheck(std::max(currentFg->GetInterpolatedFrameCount(), 1u));
             else
                 currentFeature->TickFrozenCheck();
@@ -478,7 +481,8 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         // Draw overlay
         MenuOverlayDx::Present(pSwapChain, SyncInterval, Flags, pPresentParameters, pDevice, hWnd, isUWP);
 
-        if (State::Instance().activeFgOutput == FGOutput::FSRFG || State::Instance().activeFgOutput == FGOutput::XeFG)
+        if (!externalFg.generating &&
+            (State::Instance().activeFgOutput == FGOutput::FSRFG || State::Instance().activeFgOutput == FGOutput::XeFG))
         {
             auto fgIsActive = fg != nullptr && fg->IsActive() && !fg->IsPaused();
             InputAntiLag2::injectAl2Context(pSwapChain, fgIsActive);
@@ -782,11 +786,12 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::Present(UINT SyncInterval, UIN
 
     if ((Flags & DXGI_PRESENT_TEST) == 0)
     {
-        result = LocalPresent(_real, SyncInterval, Flags, nullptr, _device, _handle, _uwp);
+        const auto externalFg = PluginApi::ExternalFrameGeneration();
+        result = LocalPresent(_real, SyncInterval, Flags, nullptr, _device, _handle, _uwp, externalFg);
 
         // When Reflex can't be used to limit, sleep in present
         // DXVK and external FG already pace their own output.
-        if (!PluginApi::HasExternalFrameGeneration() && !State::Instance().reflexLimitsFps &&
+        if (!externalFg.generating && !State::Instance().reflexLimitsFps &&
             State::Instance().activeFgOutput == FGOutput::NoFG &&
             !IdentifyGpu::getPrimaryGpu().dxgiIsDxvk && !InputCommon::can_limit_fps())
             FrameLimit::sleep(false);
@@ -1146,11 +1151,12 @@ HRESULT STDMETHODCALLTYPE WrappedIDXGISwapChain4::Present1(UINT SyncInterval, UI
 
     if ((Flags & DXGI_PRESENT_TEST) == 0)
     {
-        result = LocalPresent(_real1, SyncInterval, Flags, pPresentParameters, _device, _handle, _uwp);
+        const auto externalFg = PluginApi::ExternalFrameGeneration();
+        result = LocalPresent(_real1, SyncInterval, Flags, pPresentParameters, _device, _handle, _uwp, externalFg);
 
         // When Reflex can't be used to limit, sleep in present
         // DXVK and external FG already pace their own output.
-        if (!PluginApi::HasExternalFrameGeneration() && !State::Instance().reflexLimitsFps &&
+        if (!externalFg.generating && !State::Instance().reflexLimitsFps &&
             State::Instance().activeFgOutput == FGOutput::NoFG &&
             !IdentifyGpu::getPrimaryGpu().dxgiIsDxvk && !InputCommon::can_limit_fps())
             FrameLimit::sleep(false);

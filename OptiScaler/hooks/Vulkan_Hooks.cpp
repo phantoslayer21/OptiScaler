@@ -847,6 +847,7 @@ static VkResult hkvkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPres
     }
 
     // original call
+    PluginApi::NoteSwapChainCreation();
     ScopedVulkanCreatingSC scopedVulkanCreatingSC {};
     VkResult result;
 

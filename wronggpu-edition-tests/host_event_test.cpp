@@ -3,6 +3,7 @@
 // .github/workflows/wronggpu-edition-tests.yml:  cl /EHsc /std:c++17 /I OptiScaler/misc host_event_test.cpp
 
 #include "WrongGpuHostEvent.h"
+#include "../OptiScaler/plugins/ExternalFrameGeneration.h"
 
 #include <cstdio>
 
@@ -27,8 +28,53 @@ static int32_t FakeHostSelected(uint64_t versionId)
     return versionId == 7 ? 1 : versionId == 9 ? -1 : 0;
 }
 
+static void TestExternalFrameGeneration()
+{
+    using Claim = ExternalFrameGenerationOwner::ClaimResult;
+    ExternalFrameGenerationOwner owner;
+    int first = 0;
+    int second = 0;
+
+    CHECK(owner.Claim(&first) == Claim::Accepted);
+    CHECK(owner.Claim(&first) == Claim::Accepted);
+    CHECK(owner.HasPlugin());
+    CHECK(owner.Claim(&second) == Claim::Busy);
+    CHECK(!owner.Release(&second) && !owner.ReserveNative());
+    CHECK(owner.Release(&first) && !owner.HasPlugin());
+    CHECK(owner.Claim(&second) == Claim::Accepted);
+    owner.NoteSwapChainCreation();
+    CHECK(owner.Claim(&second) == Claim::Accepted);
+    CHECK(owner.Release(&second) && !owner.HasPlugin());
+    CHECK(owner.Claim(&first) == Claim::SwapChainStarted);
+    CHECK(owner.ReserveNative());
+    CHECK(owner.Claim(&first) == Claim::Busy);
+
+    CHECK(IsExternalFrameGenerationFresh(100, 600));
+    CHECK(!IsExternalFrameGenerationFresh(100, 601));
+
+    const auto realOnly = ExternalFrameGenerationActivity::FromReport(false, 240.0f, 40.0f);
+    CHECK(!realOnly.generating && realOnly.PresentsPerBase() == 1);
+    CHECK(realOnly.BaseIntervalUs(240.0f) == 4167);
+
+    for (uint32_t multiplier : { 4u, 5u, 6u })
+    {
+        const auto generating = ExternalFrameGenerationActivity::FromReport(true, 40.0f * multiplier, 40.0f);
+        CHECK(generating.generating && generating.PresentsPerBase() == multiplier);
+        CHECK(generating.BaseIntervalUs(40.0f * multiplier) == 25000);
+        CHECK(10 * generating.PresentsPerBase() >= 10 * multiplier);
+        CHECK(20 * generating.PresentsPerBase() >= 20 * multiplier);
+    }
+
+    const auto fractional = ExternalFrameGenerationActivity::FromReport(true, 200.0f, 55.0f);
+    CHECK(fractional.PresentsPerBase() == 4);
+    CHECK(fractional.BaseIntervalUs(150.0f) == 24242);
+    CHECK(fractional.BaseIntervalUs(0.0f) == 0);
+    CHECK(ExternalFrameGenerationActivity::FromReport(true, 0.0f, 0.0f).PresentsPerBase() == 2);
+}
+
 int main()
 {
+    TestExternalFrameGeneration();
     // 1: this model runs from now on: recreate, also when the entry was already selected
     auto a = OnVersionSelected(2, 2, 1);
     CHECK(a.setIndex && a.recreate && !a.notSaved);

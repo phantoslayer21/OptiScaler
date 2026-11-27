@@ -4,6 +4,7 @@
 
 #include <low_latency/low_latency_tech/low_latency_tech.h>
 #include <Config.h>
+#include <plugins/ExternalFrameGeneration.h>
 
 enum class InputMarkerMode
 {
@@ -161,7 +162,7 @@ class InputCommon
 
     // Called on every present: Force State and OptiScaler's FPS limit for the active output. The Reflex output is
     // limited through the Reflex hooks.
-    static void update();
+    static void update(ExternalFrameGenerationActivity externalFg = {});
     static bool can_limit_fps() { return limits_fps; }
 
     // OptiScaler's own frame generation presenter (FSR-FG, XeFG) gives the Reflex output the async calls DLSSG makes,
