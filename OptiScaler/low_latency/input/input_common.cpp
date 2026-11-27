@@ -1,6 +1,7 @@
 #include "pch.h"
 
 #include <misc/IdentifyGpu.h>
+#include <plugins/PluginApi.h>
 
 #include "input_common.h"
 #include "input_xell.h"
@@ -1236,7 +1237,8 @@ bool InputCommon::dlssg_types_presents()
 {
     auto fgOutput = State::Instance().activeFgOutput;
 
-    return activeOutput == LowLatencyMode::AntiLag2 && fgOutput != FGOutput::FSRFG && fgOutput != FGOutput::XeFG &&
+    return !PluginApi::HasExternalFrameGeneration() && activeOutput == LowLatencyMode::AntiLag2 &&
+           fgOutput != FGOutput::FSRFG && fgOutput != FGOutput::XeFG &&
            State::Instance().dlssgDetectedInterpolationCount > 0;
 }
 
