@@ -2211,6 +2211,7 @@ struct MenuCommon::RenderMenuContext
     double frameRate = 0.0;
     // Current Vulkan FG output rate, kept separate from the long-term history.
     double fgOutputFrameTimeMs = 0.0;
+    PluginApi::FrameGenerationReport pluginFrameGen;
     float menuResScale = 1.0f;
     float fpsScale = 1.0f;
     float averageFrameTime = 0.0f;
@@ -2261,7 +2262,12 @@ void MenuCommon::UpdateRenderTiming(RenderMenuContext& ctx)
         frameRate = 1000.0 / frameTime;
     }
 
-    ctx.fgOutputFrameTimeMs = fgOutputPresentRate.FrameTime(now);
+    if (PluginApi::HasExternalFrameGeneration())
+        ctx.pluginFrameGen = PluginApi::ReportedFrameGeneration();
+
+    ctx.fgOutputFrameTimeMs = ctx.pluginFrameGen.displayedFps > 0.0f
+                                  ? 1000.0 / ctx.pluginFrameGen.displayedFps
+                                  : fgOutputPresentRate.FrameTime(now);
     if (ctx.fgOutputFrameTimeMs > 0.0)
     {
         frameTime = ctx.fgOutputFrameTimeMs;
@@ -2902,6 +2908,9 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
             {
                 fgText = formatFg("DLSSG", fg->GetMaxInterpolationCount());
             }
+
+            if (!ctx.pluginFrameGen.name.empty())
+                fgText = ctx.pluginFrameGen.name + " " + ctx.pluginFrameGen.state;
 
             const auto overlayType = config->FpsOverlayType.value_or_default();
             const bool hasFeature = currentFeature && !currentFeature->IsFrozen();
@@ -4477,6 +4486,18 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
     auto& menuResScale = ctx.menuResScale;
     auto& primaryGpu = *ctx.primaryGpu;
 
+    const auto& external = ctx.pluginFrameGen;
+    if (!external.name.empty())
+    {
+        SectionTitle("Frame Generation");
+        ImGui::Text("FG Input: %s", external.input.empty() ? "External" : external.input.c_str());
+        ImGui::Text("FG Output: %s", external.name.c_str());
+        if (!external.text.empty())
+            ShowTooltip(external.text.c_str());
+        ImGui::TextDisabled("Restart the game to change the FG provider.");
+        return;
+    }
+
     /// FG INPUTS
 
     static std::vector<MenuOption<FGInput>> inputOptions;
@@ -5149,6 +5170,9 @@ void MenuCommon::RenderFGModeSlider(RenderMenuContext& ctx, const char* label, i
 
 void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
 {
+    if (!ctx.pluginFrameGen.name.empty())
+        return;
+
     auto& state = ctx.state;
     auto config = ctx.config;
     auto& currentFeature = ctx.currentFeature;
@@ -9415,13 +9439,17 @@ void MenuCommon::RenderStatusInfo(RenderMenuContext& ctx)
             }
 
             auto fgInput = state.activeFgInput;
-            if (fgInput != FGInput::NoFG)
+            if (!ctx.pluginFrameGen.name.empty())
+                pair("FG Input", ctx.pluginFrameGen.input.empty() ? "External" : ctx.pluginFrameGen.input);
+            else if (fgInput != FGInput::NoFG)
                 pair("FG Input", EnumToCode(fgInput));
             else
                 pair("FG Input", "Off", true);
 
             auto fgOutput = state.activeFgOutput;
-            if (fgOutput != FGOutput::NoFG)
+            if (!ctx.pluginFrameGen.name.empty())
+                pair("FG Output", ctx.pluginFrameGen.name);
+            else if (fgOutput != FGOutput::NoFG)
                 pair("FG Output", EnumToCode(fgOutput));
             else
                 pair("FG Output", "Off", true);
@@ -9555,7 +9583,12 @@ const MenuCommon::MenuBox* MenuCommon::GetMenuBoxes(size_t& count)
         { "magnifier", "Upscaling", "Magnifier",
           [](RenderMenuContext& c) { if (IsUpscalerActive(c.currentFeature)) RenderCard(c, RenderMagnifierSettings); } },
 
-        { "fg_selection", "Frame Gen", "Frame Generation", [](RenderMenuContext& c) { RenderCard(c, RenderFrameGenerationSelection); } },
+        { "fg_selection", "Frame Gen", "Frame Generation", [](RenderMenuContext& c) {
+            RenderCard(c, [](RenderMenuContext& card) {
+                RenderFrameGenerationSelection(card);
+                PluginApi::DrawFrameGenSections(card.menuResScale, toneMapColor);
+            });
+        } },
         { "fg_fsrfg", "Frame Gen", "FSR FG Settings", nullptr, RenderFrameGenerationRuntimeSettings },
         { "fg_xefg", "Frame Gen", "XeFG Settings", nullptr, RenderFrameGenerationRuntimeSettings },
         { "fg_dlssg", "Frame Gen", "DLSSG Settings", nullptr, RenderFrameGenerationRuntimeSettings },
@@ -9939,7 +9972,13 @@ void MenuCommon::RenderMainMenuTabs(RenderMenuContext& ctx)
         // Nvngx replacements don't use currentFG, have to use the DLSSG state detected from the game
         const FGNvngxReplacement activeNvngxFg = state.activeFgNvngx;
 
-        if (activeNvngxFg != FGNvngxReplacement::None)
+        if (!ctx.pluginFrameGen.name.empty())
+        {
+            ImGui::TextColored(StatusOk(), "%s %s", ctx.pluginFrameGen.name.c_str(), ctx.pluginFrameGen.state.c_str());
+            if (!ctx.pluginFrameGen.text.empty())
+                ShowTooltip(ctx.pluginFrameGen.text.c_str());
+        }
+        else if (activeNvngxFg != FGNvngxReplacement::None)
         {
             const char* nvngxName = activeNvngxFg == FGNvngxReplacement::Nukems   ? "Nukems"
                                     : activeNvngxFg == FGNvngxReplacement::Arturs ? "Enabler"

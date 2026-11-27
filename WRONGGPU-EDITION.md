@@ -29,7 +29,14 @@ This branch is OptiScaler with a few changes for the WrongGPU upscaler. It is bu
 5. **Diagnostics, off by default.** `[Hotfix] DredDiagnostics=true` (D3D12 DRED breadcrumbs and page-fault
    data, dumped once when the device is removed) and `[Hotfix] NullRootViewFix=true` (null root views logged
    and replaced by a zero buffer).
-6. **The player's selection in the version box is told to the upscaler.** When the player selects a version in
+6. **Plugin interface, version 6.** A plugin can claim Frame Generation output with
+   `ReportFrameGeneration`. Its input and output appear in the Frame Gen tab, its state appears in the sidebar,
+   and the FPS overlay uses its measured output rate when available. Ownership is exclusive for the process.
+   Configured native FG reserves the host first. A plugin can export `OptiPluginPrepareASI` to defer hook
+   installation until `OptiPluginInit` can claim the output. Changing providers requires a game restart.
+   `RegisterFrameGenSection` adds controls below the Frame Gen tab's input and output rows with the existing
+   plugin widgets.
+7. **The player's selection in the version box is told to the upscaler.** When the player selects a version in
    the version box, the upscaler's DLL is told first, through `WrongGpuHostSelectedV1(versionId)`, if it
    exports it (WrongGPU's FFX DLL does, and records a selection of one of its models as the player's model
    choice). The result decides (`OptiScaler/misc/WrongGpuHostEvent.h`, `OnVersionSelected`): 1, the selected

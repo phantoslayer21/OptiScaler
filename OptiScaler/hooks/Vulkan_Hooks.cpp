@@ -1,5 +1,7 @@
 #include "pch.h"
 
+#include <plugins/PluginApi.h>
+
 #include "Vulkan_Hooks.h"
 
 #include <Util.h>
@@ -319,6 +321,10 @@ static IFGFeature_Vk* CreateFGFeature()
 
     if (state.currentVkFG != nullptr || !supportedInput)
         return state.currentVkFG;
+
+    if ((state.activeFgOutput == FGOutput::FSRFG || state.activeFgOutput == FGOutput::DLSSG ||
+         state.activeFgOutput == FGOutput::Reprojection) && !PluginApi::ReserveNativeFrameGeneration())
+        return nullptr;
 
     if (state.activeFgOutput == FGOutput::FSRFG)
     {

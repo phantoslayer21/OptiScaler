@@ -8,6 +8,7 @@
 #include <imgui/imgui_internal.h>
 
 #include <charconv>
+#include <limits>
 
 #include <proxies/KernelBase_Proxy.h>
 #include "detours/detours.h"
@@ -36,7 +37,15 @@ std::vector<std::unique_ptr<OptiPlugin>> _plugins;
 std::vector<HMODULE> _initedModules;
 std::vector<std::shared_ptr<PluginTab>> _tabs;
 std::vector<std::shared_ptr<PluginTab>> _cards; // Custom tab cards, name is the card title
+std::vector<std::shared_ptr<PluginTab>> _frameGenSections;
 std::mutex _mutex;
+
+std::mutex _frameGenMutex;
+std::atomic<bool> _externalFrameGen{ false };
+bool _nativeFrameGen = false;
+OptiPlugin* _frameGenPlugin = nullptr;
+PluginApi::FrameGenerationReport _frameGenReport;
+ULONGLONG _frameGenReportedAt = 0;
 
 // The upscaler a plugin runs itself (ReportUpscaler)
 struct ReportedUpscalerState
@@ -225,6 +234,55 @@ bool Api_RegisterCustomCard(OptiPlugin* plugin, const char* title, OptiDrawTabFn
 
     LOG_INFO("[{}] Registered Custom tab card: {}", plugin->name, title);
 
+    return true;
+}
+
+bool Api_RegisterFrameGenSection(OptiPlugin* plugin, OptiDrawTabFn draw, void* userData)
+{
+    if (plugin == nullptr || draw == nullptr)
+        return false;
+
+    std::lock_guard<std::mutex> lock(_mutex);
+    if (std::ranges::any_of(_frameGenSections, [plugin](const auto& entry) { return entry->plugin == plugin; }))
+        return false;
+
+    auto section = std::make_shared<PluginTab>();
+    section->plugin = plugin;
+    section->name = "Frame Gen";
+    section->draw = draw;
+    section->userData = userData;
+    _frameGenSections.push_back(std::move(section));
+    return true;
+}
+
+bool Api_ReportFrameGeneration(OptiPlugin* plugin, const char* name, const char* state, const char* text,
+                               const char* input, float displayedFps)
+{
+    if (plugin == nullptr)
+        return false;
+
+    std::lock_guard<std::mutex> lock(_frameGenMutex);
+    if (name == nullptr || *name == '\0')
+    {
+        if (_frameGenPlugin != plugin)
+            return false;
+        _frameGenReport.state = "Off";
+        _frameGenReport.text.clear();
+        _frameGenReport.displayedFps = 0.0f;
+        return true;
+    }
+
+    if (_nativeFrameGen || (_frameGenPlugin != nullptr && _frameGenPlugin != plugin))
+        return false;
+
+    const float rate = displayedFps > 0.0f && displayedFps <= std::numeric_limits<float>::max()
+                           ? displayedFps
+                           : 0.0f;
+    _frameGenReport = { name, state != nullptr ? state : "", text != nullptr ? text : "",
+                        input != nullptr ? input : "", rate };
+    _frameGenReportedAt = GetTickCount64();
+    _frameGenPlugin = plugin;
+    _externalFrameGen.store(true, std::memory_order_release);
     return true;
 }
 
@@ -781,6 +839,9 @@ const OptiPluginApi _api = {
 
     .BeginExternalCommandListWork = Api_BeginExternalCommandListWork,
     .EndExternalCommandListWork = Api_EndExternalCommandListWork,
+
+    .ReportFrameGeneration = Api_ReportFrameGeneration,
+    .RegisterFrameGenSection = Api_RegisterFrameGenSection,
 };
 
 // Runs one tab or card callback with the widget state set up, a crash in it disables that entry
@@ -900,6 +961,8 @@ void PluginApi::InitPlugin(HMODULE module, PFN_OptiPluginInit init, const std::f
     std::lock_guard<std::mutex> lock(_mutex);
     std::erase_if(_tabs, [plugin](const auto& tab) { return tab->plugin == plugin; });
     std::erase_if(_cards, [plugin](const auto& card) { return card->plugin == plugin; });
+    std::erase_if(_frameGenSections, [plugin](const auto& section) { return section->plugin == plugin; });
+    Api_ReportFrameGeneration(plugin, nullptr, nullptr, nullptr, nullptr, 0.0f);
 }
 
 std::vector<PluginApi::TabInfo> PluginApi::GetTabs()
@@ -943,6 +1006,44 @@ bool PluginApi::DrawCustomCards(float menuScale, ImVec4 (*colorMap)(const ImVec4
         DrawEntry(*card, menuScale, colorMap, true);
 
     return !cards.empty();
+}
+
+bool PluginApi::HasExternalFrameGeneration()
+{
+    return _externalFrameGen.load(std::memory_order_acquire);
+}
+
+bool PluginApi::ReserveNativeFrameGeneration()
+{
+    std::lock_guard<std::mutex> lock(_frameGenMutex);
+    if (_frameGenPlugin != nullptr)
+        return false;
+    _nativeFrameGen = true;
+    return true;
+}
+
+PluginApi::FrameGenerationReport PluginApi::ReportedFrameGeneration()
+{
+    std::lock_guard<std::mutex> lock(_frameGenMutex);
+    auto report = _frameGenReport;
+    if (GetTickCount64() - _frameGenReportedAt > 500)
+        report.displayedFps = 0.0f;
+    return report;
+}
+
+void PluginApi::DrawFrameGenSections(float menuScale, ImVec4 (*colorMap)(const ImVec4&))
+{
+    std::vector<std::shared_ptr<PluginTab>> sections;
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        sections = _frameGenSections;
+    }
+
+    for (const auto& section : sections)
+    {
+        ImGui::Spacing();
+        DrawEntry(*section, menuScale, colorMap, false);
+    }
 }
 
 bool PluginApi::ReportedUpscaler(std::string* name, float* gpuTimeMs)

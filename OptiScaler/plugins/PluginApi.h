@@ -30,6 +30,18 @@ class PluginApi
     // The upscaler a plugin reported in the last half second (ReportUpscaler), false when there is none
     static bool ReportedUpscaler(std::string* name, float* gpuTimeMs);
 
+    struct FrameGenerationReport
+    {
+        std::string name, state, text, input;
+        float displayedFps = 0.0f;
+    };
+
+    static FrameGenerationReport ReportedFrameGeneration();
+    static bool HasExternalFrameGeneration();
+    // Native FG keeps its reservation for the process because its swapchain can be recreated.
+    static bool ReserveNativeFrameGeneration();
+    static void DrawFrameGenSections(float menuScale, ImVec4 (*colorMap)(const ImVec4&));
+
     // Called by StreamlineHooks: installs the plugins' Streamline routes on the interposer it just hooked (2.x),
     // and removes them before it unhooks the interposer
     static void OnInterposerHooked(HMODULE module, uint32_t major, uint32_t minor, uint32_t patch);
