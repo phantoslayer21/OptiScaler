@@ -34,6 +34,8 @@ class PluginApi
     {
         std::string name, state, text, input;
         float displayedFps = 0.0f;
+        float baseFps = 0.0f;
+        bool generating = false;
     };
 
     static FrameGenerationReport ReportedFrameGeneration();

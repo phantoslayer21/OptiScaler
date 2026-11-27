@@ -243,8 +243,11 @@ bool Api_RegisterFrameGenSection(OptiPlugin* plugin, OptiDrawTabFn draw, void* u
         return false;
 
     std::lock_guard<std::mutex> lock(_mutex);
-    if (std::ranges::any_of(_frameGenSections, [plugin](const auto& entry) { return entry->plugin == plugin; }))
-        return false;
+    const auto found = std::ranges::find_if(_frameGenSections, [plugin](const auto& entry) {
+        return entry->plugin == plugin;
+    });
+    if (found != _frameGenSections.end())
+        return (*found)->draw == draw && (*found)->userData == userData;
 
     auto section = std::make_shared<PluginTab>();
     section->plugin = plugin;
@@ -256,7 +259,7 @@ bool Api_RegisterFrameGenSection(OptiPlugin* plugin, OptiDrawTabFn draw, void* u
 }
 
 bool Api_ReportFrameGeneration(OptiPlugin* plugin, const char* name, const char* state, const char* text,
-                               const char* input, float displayedFps)
+                               const char* input, float displayedFps, float baseFps, bool generating)
 {
     if (plugin == nullptr)
         return false;
@@ -269,17 +272,19 @@ bool Api_ReportFrameGeneration(OptiPlugin* plugin, const char* name, const char*
         _frameGenReport.state = "Off";
         _frameGenReport.text.clear();
         _frameGenReport.displayedFps = 0.0f;
+        _frameGenReport.baseFps = 0.0f;
+        _frameGenReport.generating = false;
         return true;
     }
 
     if (_nativeFrameGen || (_frameGenPlugin != nullptr && _frameGenPlugin != plugin))
         return false;
 
-    const float rate = displayedFps > 0.0f && displayedFps <= std::numeric_limits<float>::max()
-                           ? displayedFps
-                           : 0.0f;
+    const auto validRate = [](float rate) {
+        return rate > 0.0f && rate <= std::numeric_limits<float>::max() ? rate : 0.0f;
+    };
     _frameGenReport = { name, state != nullptr ? state : "", text != nullptr ? text : "",
-                        input != nullptr ? input : "", rate };
+                        input != nullptr ? input : "", validRate(displayedFps), validRate(baseFps), generating };
     _frameGenReportedAt = GetTickCount64();
     _frameGenPlugin = plugin;
     _externalFrameGen.store(true, std::memory_order_release);
@@ -962,7 +967,7 @@ void PluginApi::InitPlugin(HMODULE module, PFN_OptiPluginInit init, const std::f
     std::erase_if(_tabs, [plugin](const auto& tab) { return tab->plugin == plugin; });
     std::erase_if(_cards, [plugin](const auto& card) { return card->plugin == plugin; });
     std::erase_if(_frameGenSections, [plugin](const auto& section) { return section->plugin == plugin; });
-    Api_ReportFrameGeneration(plugin, nullptr, nullptr, nullptr, nullptr, 0.0f);
+    Api_ReportFrameGeneration(plugin, nullptr, nullptr, nullptr, nullptr, 0.0f, 0.0f, false);
 }
 
 std::vector<PluginApi::TabInfo> PluginApi::GetTabs()
@@ -1027,7 +1032,16 @@ PluginApi::FrameGenerationReport PluginApi::ReportedFrameGeneration()
     std::lock_guard<std::mutex> lock(_frameGenMutex);
     auto report = _frameGenReport;
     if (GetTickCount64() - _frameGenReportedAt > 500)
+    {
         report.displayedFps = 0.0f;
+        report.baseFps = 0.0f;
+        if (report.generating)
+        {
+            report.generating = false;
+            report.state = "Waiting";
+            report.text.clear();
+        }
+    }
     return report;
 }
 

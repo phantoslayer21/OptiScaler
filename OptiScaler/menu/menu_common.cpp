@@ -3017,11 +3017,20 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
                 shownAt = now;
             }
 
-            // With frame generation also the base frame rate
-            const std::string fpsValue =
-                interpolatedFrameCount
-                    ? StrFmt("%.1f/%.1f", shown.frameRate, shown.frameRate / (double) (interpolatedFrameCount + 1))
-                    : StrFmt("%.1f", shown.frameRate);
+            // External FG supplies rates for the same sample window, including skipped images.
+            std::string fpsValue;
+            if (ctx.pluginFrameGen.displayedFps > 0.0f)
+            {
+                fpsValue = ctx.pluginFrameGen.baseFps > 0.0f
+                               ? StrFmt("%.1f/%.1f", ctx.pluginFrameGen.displayedFps, ctx.pluginFrameGen.baseFps)
+                               : StrFmt("%.1f", ctx.pluginFrameGen.displayedFps);
+            }
+            else
+            {
+                fpsValue = interpolatedFrameCount
+                               ? StrFmt("%.1f/%.1f", shown.frameRate, shown.frameRate / (interpolatedFrameCount + 1.0))
+                               : StrFmt("%.1f", shown.frameRate);
+            }
 
             const auto overlayRows = OverlayRows(overlayType);
             std::array<bool, OverlayRow_COUNT> rowShown {};

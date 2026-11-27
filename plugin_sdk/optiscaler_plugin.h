@@ -225,14 +225,14 @@ extern "C"
 
         // Version 6 -------------------------------------------------------------------------------------------
 
-        // Claims the host's FG output for this plugin. Repeat to update the status and measured display rate
+        // Claims the host's FG output for this plugin. Repeat to update the status and output/base display rates
         // (frames/second, 0 if unknown). A null name stops reporting activity. Strings are copied; state is the short
         // sidebar label, text is the detailed status, input is the game's FG interface name (may be null).
         // Returns false if the output is owned by another plugin or native FG already reserved it. A plugin must
         // obtain the claim before installing FG hooks. Ownership lasts until the process exits, including when the
-        // plugin is off; the displayed rate expires. Call from any thread.
+        // plugin is off. Active status and rates expire if updates stop. Call from any thread.
         bool (*ReportFrameGeneration)(OptiPlugin* plugin, const char* name, const char* state, const char* text,
-                                      const char* input, float displayedFps);
+                                      const char* input, float displayedFps, float baseFps, bool generating);
 
         // Draws with the usual plugin widgets below the input/output rows of the Frame Gen tab, whether or not the
         // plugin owns the FG output. One callback per plugin. The callback draws its content inside the host card.
