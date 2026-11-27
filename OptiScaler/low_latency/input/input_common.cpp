@@ -1414,9 +1414,6 @@ void InputCommon::update(ExternalFrameGenerationActivity externalFg)
 
         if (std::exchange(lastXefgPaced, xefgPaced) != xefgPaced || overrideChanged)
             apply_sleep_mode(current_tech.get());
-
-        if (current_tech->get_mode() == LowLatencyMode::AntiLag2)
-            static_cast<AntiLag2*>(current_tech.get())->observe_presenter_state(externalFg.generating);
     }
 
     // The output only sleeps while the game's low latency calls drive it
@@ -1495,14 +1492,27 @@ void InputCommon::update(ExternalFrameGenerationActivity externalFg)
     }
 }
 
+AntiLag2PacingState InputCommon::antilag2_pacing_state()
+{
+    auto current_tech = currently_active_tech.load();
+    if (current_tech == nullptr || current_tech->get_mode() != LowLatencyMode::AntiLag2 || !current_tech->is_enabled())
+        return AntiLag2PacingState::Active;
+
+    return static_cast<AntiLag2*>(current_tech.get())->pacing_state();
+}
+
 bool InputCommon::is_antilag2_pacing_suspended()
+{
+    return antilag2_pacing_state() != AntiLag2PacingState::Active;
+}
+
+AntiLag2PacingCounters InputCommon::antilag2_pacing_counters()
 {
     auto current_tech = currently_active_tech.load();
     if (current_tech == nullptr || current_tech->get_mode() != LowLatencyMode::AntiLag2)
-        return false;
+        return {};
 
-    return AntiLag2ExternalFgPacingController::ShouldSuspendPacing(current_tech->is_enabled(),
-                                                                   PluginApi::ExternalFrameGeneration().generating);
+    return static_cast<AntiLag2*>(current_tech.get())->pacing_counters();
 }
 
 InputResult InputCommon::mark_present_start(IUnknown* pDevice)

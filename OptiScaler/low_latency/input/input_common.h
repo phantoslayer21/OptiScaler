@@ -164,8 +164,11 @@ class InputCommon
     // limited through the Reflex hooks.
     static void update(ExternalFrameGenerationActivity externalFg = {});
     static bool can_limit_fps() { return limits_fps; }
-    // True when Anti-Lag 2 is the active enabled output and its sleep pacing is paused while external FG generates.
+    // True when Anti-Lag 2 is the active enabled output and its sleep pacing is confirmed paused while external FG
+    // generates (or while a failed driver restore is retrying).
     static bool is_antilag2_pacing_suspended();
+    static AntiLag2PacingState antilag2_pacing_state();
+    static AntiLag2PacingCounters antilag2_pacing_counters();
 
     // OptiScaler's own frame generation presenter (FSR-FG, XeFG) gives the Reflex output the async calls DLSSG makes,
     // with XeFG AntiLag 2 also gets the out of band presents

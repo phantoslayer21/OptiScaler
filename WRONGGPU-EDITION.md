@@ -49,9 +49,12 @@ This branch is OptiScaler with a few changes for the WrongGPU upscaler. It is bu
    stop. Configured native FG reserves the host first. A plugin can export `OptiPluginPrepareASI` to defer hook
    installation until `OptiPluginInit` can claim the output before swap-chain creation. A plugin can release
    its claim. The host also releases it if plugin initialization fails or declines. While a fresh report shows
-   generated output, the external owner paces output and OptiScaler pauses its swap-chain FPS limiter and
-   FSR Anti-Lag 2.0 sleep pacing (resuming automatically once generation stops or reports expire).
-   Low-latency limiters apply the configured cap to output FPS using a stabilized output-to-base ratio.
+   generated output, the external owner paces output and three OptiScaler pacing paths are paused: FSR Anti-Lag 2.0
+   sleep pacing, FSR Anti-Lag 2.0's FPS cap, and OptiScaler's fallback Present limiter (including under Anti-Lag 2).
+   All three resume automatically when generation stops or when the latest report is older than 500 ms. For an
+   active FPS cap while external FG generates under Anti-Lag 2, use the in-game cap, a driver limiter / Radeon Chill,
+   or a low-latency / limiter output mode other than Anti-Lag 2 (other active low-latency limiters apply the
+   configured cap to output FPS using a stabilized output-to-base ratio).
    While an external owner holds the claim, OptiScaler keeps its own FG enablement off and skips synthetic
    game-FG present markers and native upscaler GPU timing reads on the external presenter queue (re-enabled if
    the claim is released). Upscalers can still report their own GPU timings.

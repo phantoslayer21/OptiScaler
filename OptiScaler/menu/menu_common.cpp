@@ -7001,7 +7001,9 @@ void MenuCommon::RenderLowLatencySettings(RenderMenuContext& ctx)
 
     LowLatencyInput activeInput {};
     LowLatencyMode activeOutput {};
-    const bool al2PausedForExternalFg = InputCommon::is_antilag2_pacing_suspended();
+    const auto al2PacingState = InputCommon::antilag2_pacing_state();
+    const bool al2PausedForExternalFg = al2PacingState != AntiLag2PacingState::Active;
+    const auto al2Counters = InputCommon::antilag2_pacing_counters();
 
     if (ImGui::BeginTable("lowLatencyActive", 2, ImGuiTableFlags_SizingStretchSame))
     {
@@ -7013,8 +7015,18 @@ void MenuCommon::RenderLowLatencySettings(RenderMenuContext& ctx)
 
         ImGui::TableNextColumn();
 
-        ImGui::Text("Active output: %s%s", GetMenuOptionLabel(lowLatencyOutput, activeOutput).c_str(),
-                    al2PausedForExternalFg ? " (Paused)" : "");
+        if (al2PausedForExternalFg)
+        {
+            ImGui::Text("Active output: %s (Paused: %llu/%llu%s)",
+                        GetMenuOptionLabel(lowLatencyOutput, activeOutput).c_str(),
+                        static_cast<unsigned long long>(al2Counters.suspensions),
+                        static_cast<unsigned long long>(al2Counters.resumes),
+                        al2Counters.driverFailures > 0 ? ", err" : "");
+        }
+        else
+        {
+            ImGui::Text("Active output: %s", GetMenuOptionLabel(lowLatencyOutput, activeOutput).c_str());
+        }
 
         ImGui::EndTable();
     }
@@ -7146,10 +7158,22 @@ void MenuCommon::RenderLowLatencySettings(RenderMenuContext& ctx)
 
     if (al2PausedForExternalFg)
     {
-        const char* fgName =
-            ctx.pluginFrameGen.name.empty() ? "external frame generation" : ctx.pluginFrameGen.name.c_str();
+        const auto notice = FormatAntiLag2PausedNotice(al2PacingState, ctx.pluginFrameGen.generating,
+                                                       ctx.pluginFrameGen.name.c_str(), al2Counters);
+        if (!notice.empty())
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, StatusWarn());
+            ImGui::TextWrapped("%s", notice.c_str());
+            ImGui::PopStyleColor();
+        }
+    }
+    else if (activeOutput == LowLatencyMode::AntiLag2 && al2Counters.driverFailures > 0)
+    {
         ImGui::PushStyleColor(ImGuiCol_Text, StatusWarn());
-        ImGui::TextWrapped("FSR Anti-Lag 2.0 pacing is paused while %s is generating.", fgName);
+        ImGui::TextWrapped("FSR Anti-Lag 2.0 driver update failures: %llu (suspensions: %llu, resumes: %llu).",
+                           static_cast<unsigned long long>(al2Counters.driverFailures),
+                           static_cast<unsigned long long>(al2Counters.suspensions),
+                           static_cast<unsigned long long>(al2Counters.resumes));
         ImGui::PopStyleColor();
     }
 

@@ -10,37 +10,93 @@ unsigned int AntiLag2::desired_max_fps() const
     return intervalUs > 0 ? static_cast<unsigned int>(std::round(1000000.0f / intervalUs)) : 0u;
 }
 
-HRESULT AntiLag2::apply_pacing_decision(const AntiLag2ExternalFgPacingController::SleepDecision& decision)
+HRESULT AntiLag2::execute_pacing_plan(const AntiLag2ExternalFgPacingController::SleepPlan& plan, uint64_t nowMs)
 {
-    if (decision.logSuspendedOnce)
-    {
-        LOG_INFO("External frame generation is active; suspending FSR Anti-Lag 2.0 pacing while generating");
-    }
-    else if (decision.logSuspendedTransition)
-    {
-        LOG_DEBUG("External frame generation is active; suspending FSR Anti-Lag 2.0 pacing while generating");
-    }
-    else if (decision.logResumedTransition)
-    {
-        LOG_DEBUG("External frame generation stopped; resuming FSR Anti-Lag 2.0 pacing");
-    }
-
-    if (decision.action == AntiLag2ExternalFgPacingController::UpdateAction::Skip)
+    if (!plan.activeCallSpot)
         return S_OK;
 
-    HRESULT result = {};
+    HRESULT result = S_OK;
+    bool driverSucceeded = true;
 
-    if (dx12_ctx.m_pAntiLagAPI)
-        result = AMD::AntiLag2DX12::Update(&dx12_ctx, decision.updateEnabled, decision.updateMaxFps);
-    else if (dx11_ctx.m_pAntiLagAPI)
-        result = AMD::AntiLag2DX11::Update(&dx11_ctx, decision.updateEnabled, decision.updateMaxFps);
+    if (plan.action != AntiLag2ExternalFgPacingController::UpdateAction::Skip)
+    {
+        if (dx12_ctx.m_pAntiLagAPI)
+        {
+            const bool prevEnabled = dx12_ctx.m_enabled;
+            const unsigned int prevMaxFps = dx12_ctx.m_maxFPS;
+            result = AMD::AntiLag2DX12::Update(&dx12_ctx, plan.updateEnabled, plan.updateMaxFps);
+            driverSucceeded = SUCCEEDED(result);
+            if (!driverSucceeded)
+            {
+                // Restore cached SDK context fields so the next bounded retry re-sends APIData_v1.
+                dx12_ctx.m_enabled = prevEnabled;
+                dx12_ctx.m_maxFPS = prevMaxFps;
+            }
+        }
+        else if (dx11_ctx.m_pAntiLagAPI)
+        {
+            const bool prevEnabled = dx11_ctx.m_enabled;
+            const unsigned int prevMaxFps = dx11_ctx.m_maxFPS;
+            result = AMD::AntiLag2DX11::Update(&dx11_ctx, plan.updateEnabled, plan.updateMaxFps);
+            driverSucceeded = SUCCEEDED(result);
+            if (!driverSucceeded)
+            {
+                dx11_ctx.m_enabled = prevEnabled;
+                dx11_ctx.m_maxFPS = prevMaxFps;
+            }
+        }
+        else
+        {
+            result = E_NOINTERFACE;
+            driverSucceeded = false;
+        }
 
-    LOG_TRACE_LOWLATENCY("FSR Anti-Lag 2.0 Call Spot: {} (action: {}, enabled: {}, max_fps: {})",
-                         current_call_spot == CallSpot::SimulationStart ? "SimulationStart" : "SleepCall",
-                         decision.action == AntiLag2ExternalFgPacingController::UpdateAction::DisableDriver
-                             ? "DisableDriver"
-                             : "Pace",
-                         decision.updateEnabled, decision.updateMaxFps);
+        LOG_TRACE_LOWLATENCY("FSR Anti-Lag 2.0 Call Spot: {} (action: {}, enabled: {}, max_fps: {}, hr: {:X})",
+                             current_call_spot == CallSpot::SimulationStart ? "SimulationStart" : "SleepCall",
+                             plan.action == AntiLag2ExternalFgPacingController::UpdateAction::DisableDriver
+                                 ? "DisableDriver"
+                                 : "Pace",
+                             plan.updateEnabled, plan.updateMaxFps, static_cast<uint32_t>(result));
+    }
+
+    const auto log = pacing_controller.CompleteUpdate(plan, driverSucceeded, nowMs);
+
+    using LogKind = AntiLag2ExternalFgPacingController::TransitionLogKind;
+    switch (log.kind)
+    {
+    case LogKind::InfoSuspended:
+        LOG_INFO("FSR Anti-Lag 2.0 pacing suspended (reason: {}, suspensions={}, resumes={}, driver_failures={})",
+                 AntiLag2TransitionReasonName(log.reason), log.counters.suspensions, log.counters.resumes,
+                 log.counters.driverFailures);
+        break;
+
+    case LogKind::InfoResumed:
+        LOG_INFO("FSR Anti-Lag 2.0 pacing resumed (reason: {}, suspensions={}, resumes={}, driver_failures={})",
+                 AntiLag2TransitionReasonName(log.reason), log.counters.suspensions, log.counters.resumes,
+                 log.counters.driverFailures);
+        break;
+
+    case LogKind::InfoSummary:
+        LOG_INFO("FSR Anti-Lag 2.0 pacing transition summary (state: {}, last_reason: {}, suppressed={}, "
+                 "suspensions={}, resumes={}, driver_failures={})",
+                 log.currentlySuspended ? "suspended" : "active", AntiLag2TransitionReasonName(log.reason),
+                 log.suppressedTransitions, log.counters.suspensions, log.counters.resumes,
+                 log.counters.driverFailures);
+        break;
+
+    case LogKind::WarnDriverFailure:
+        LOG_WARN("FSR Anti-Lag 2.0 driver update failed (action: {}, reason: {}, hr: {:X}, retry_in_ms={}, "
+                 "suspensions={}, resumes={}, driver_failures={})",
+                 log.failedAction == AntiLag2ExternalFgPacingController::UpdateAction::DisableDriver ? "disable"
+                                                                                                     : "restore/pace",
+                 AntiLag2TransitionReasonName(log.reason), static_cast<uint32_t>(result), log.nextRetryDelayMs,
+                 log.counters.suspensions, log.counters.resumes, log.counters.driverFailures);
+        break;
+
+    case LogKind::None:
+    default:
+        break;
+    }
 
     return result;
 }
@@ -156,7 +212,6 @@ void AntiLag2::set_sleep_mode(SleepMode* sleep_mode)
     // low_latency_boost
     // use_markers_to_optimize
 
-    low_latency_enabled = sleep_mode->low_latency_enabled;
     al2_low_latency_enabled.store(sleep_mode->low_latency_enabled, std::memory_order_release);
     minimum_interval_us.store(
         sleep_mode->minimum_interval_us,
@@ -165,13 +220,14 @@ void AntiLag2::set_sleep_mode(SleepMode* sleep_mode)
 
 void AntiLag2::sleep(std::optional<uint32_t> frame_id)
 {
-    const bool externalFgGenerating = PluginApi::ExternalFrameGeneration().generating;
-    const auto decision = pacing_controller.OnSleep(is_enabled(), desired_max_fps(), externalFgGenerating);
+    const auto externalFg = PluginApi::ExternalFrameGeneration();
+    const uint64_t nowMs = GetTickCount64();
+    const auto plan = pacing_controller.OnSleep(is_enabled(), desired_max_fps(), externalFg, nowMs);
     current_call_spot =
         pacing_controller.CurrentCallSpot() == AntiLag2ExternalFgPacingController::CallSpot::SimulationStart
             ? CallSpot::SimulationStart
             : CallSpot::SleepCall;
-    apply_pacing_decision(decision);
+    execute_pacing_plan(plan, nowMs);
 }
 
 void AntiLag2::set_marker(IUnknown* pDevice, const MarkerParams& marker_params)
@@ -180,14 +236,14 @@ void AntiLag2::set_marker(IUnknown* pDevice, const MarkerParams& marker_params)
     {
     case MarkerType::SIMULATION_START:
     {
-        const bool externalFgGenerating = PluginApi::ExternalFrameGeneration().generating;
-        const auto decision =
-            pacing_controller.OnSimulationStart(is_enabled(), desired_max_fps(), externalFgGenerating);
+        const auto externalFg = PluginApi::ExternalFrameGeneration();
+        const uint64_t nowMs = GetTickCount64();
+        const auto plan = pacing_controller.OnSimulationStart(is_enabled(), desired_max_fps(), externalFg, nowMs);
         current_call_spot =
             pacing_controller.CurrentCallSpot() == AntiLag2ExternalFgPacingController::CallSpot::SimulationStart
                 ? CallSpot::SimulationStart
                 : CallSpot::SleepCall;
-        apply_pacing_decision(decision);
+        execute_pacing_plan(plan, nowMs);
         break;
     }
 

@@ -14,6 +14,7 @@ struct ExternalFrameGenerationActivity
 {
     bool generating = false;
     double outputPerBase = 1.0;
+    bool stale = false;
 
     static ExternalFrameGenerationActivity FromReport(bool generating, float outputFps, float baseFps)
     {
@@ -277,9 +278,11 @@ class ExternalFrameGenerationState
     ExternalFrameGenerationActivity Activity(uint64_t now) const
     {
         std::lock_guard<std::mutex> lock(_mutex);
-        if (!_report.generating || !IsExternalFrameGenerationFresh(_reportedAt, now))
+        if (!_report.generating)
             return {};
-        return { true, _ratioFilter.Current() };
+        if (!IsExternalFrameGenerationFresh(_reportedAt, now))
+            return { false, 1.0, true };
+        return { true, _ratioFilter.Current(), false };
     }
 
     ExternalFrameGenerationReport Snapshot(uint64_t now) const
@@ -324,15 +327,76 @@ class ExternalFrameGenerationState
     ExternalFrameGenerationRatioFilter _ratioFilter;
 };
 
+enum class AntiLag2TransitionReason : uint8_t
+{
+    None = 0,
+    Generating = 1,
+    Stopped = 2,
+    StaleReport = 3,
+};
+
+inline const char* AntiLag2TransitionReasonName(AntiLag2TransitionReason reason)
+{
+    switch (reason)
+    {
+    case AntiLag2TransitionReason::Generating:
+        return "generating";
+    case AntiLag2TransitionReason::Stopped:
+        return "stopped";
+    case AntiLag2TransitionReason::StaleReport:
+        return "stale report";
+    default:
+        return "none";
+    }
+}
+
+struct AntiLag2PacingCounters
+{
+    uint64_t suspensions = 0;
+    uint64_t resumes = 0;
+    uint64_t driverFailures = 0;
+};
+
+enum class AntiLag2PacingState : uint8_t
+{
+    Active = 0,
+    PausedForExternalFg = 1,
+    PausedRetryingRestore = 2,
+};
+
+inline std::string FormatAntiLag2PausedNotice(AntiLag2PacingState state, bool externalFgGenerating,
+                                              const char* pluginName, const AntiLag2PacingCounters& counters)
+{
+    if (state == AntiLag2PacingState::Active)
+        return {};
+
+    const std::string suffix = " (suspensions: " + std::to_string(counters.suspensions) +
+                               ", resumes: " + std::to_string(counters.resumes) +
+                               ", failures: " + std::to_string(counters.driverFailures) + ").";
+
+    if (state == AntiLag2PacingState::PausedRetryingRestore)
+        return "FSR Anti-Lag 2.0 pacing is still paused while driver restore retries" + suffix;
+
+    if (!externalFgGenerating)
+        return "FSR Anti-Lag 2.0 pacing is still paused pending driver restore" + suffix;
+
+    const char* fgName = (pluginName != nullptr && *pluginName != '\0') ? pluginName : "external frame generation";
+    return std::string("FSR Anti-Lag 2.0 pacing is paused while ") + fgName + " is generating" + suffix;
+}
+
 // Coordinates Anti-Lag 2 call-spot tracking and sleep-pacing suspension while an external frame-generation
 // plugin is actively generating. Under Plugin API v6 the host does not receive per-present real/interpolated
 // tags from the external presenter worker, so untyped generated presents corrupt amdxc64's Anti-Lag 2 pacing
 // model. While a fresh external report says generating:
-//   - On the game thread, transitions the Anti-Lag 2 driver state once to disabled (eMode = Off, maxFPS = 0)
-//     if it was previously enabled, then skips subsequent Anti-Lag 2 Update calls (0 driver sleeps).
+//   - On the game thread, plans a single transition to disabled (eMode = Off, maxFPS = 0) if the driver was
+//     enabled, and commits tracked state + counters only after the driver confirms success.
+//   - On driver update failure, keeps tracked state truthful, increments driverFailures, emits a warning, and
+//     retries on a bounded exponential schedule (250 ms..5000 ms) with no per-frame spam.
 //   - Skips MarkEndOfFrameRendering and async frame-type updates while generating.
 //   - Keeps CallSpot frame counters synchronized across suspend/resume so resuming never flips call spots
 //     or double-sleeps.
+//   - Logs the first 8 confirmed suspend/resume transitions at INFO with reason (generating, stopped, stale
+//     report), then at most one INFO summary line per 10 s with cumulative counts.
 //   - Never invokes Anti-Lag 2 driver updates from the presenter worker thread.
 class AntiLag2ExternalFgPacingController
 {
@@ -346,21 +410,46 @@ class AntiLag2ExternalFgPacingController
     enum class UpdateAction : uint8_t
     {
         Skip = 0,          // Do not invoke AntiLag2::Update
-        DisableDriver = 1, // Invoke AntiLag2::Update(ctx, false, 0) once on the game thread to clear eMode=On
+        DisableDriver = 1, // Invoke AntiLag2::Update(ctx, false, 0) on the game thread to clear eMode=On
         Pace = 2,          // Invoke AntiLag2::Update(ctx, updateEnabled, updateMaxFps) on the game thread
     };
 
-    struct SleepDecision
+    enum class TransitionLogKind : uint8_t
+    {
+        None = 0,
+        InfoSuspended = 1,
+        InfoResumed = 2,
+        InfoSummary = 3,
+        WarnDriverFailure = 4,
+    };
+
+    struct SleepPlan
     {
         UpdateAction action = UpdateAction::Skip;
+        bool desiredEnabled = false;
         bool updateEnabled = false;
         unsigned int updateMaxFps = 0;
-        bool logSuspendedOnce = false;
-        bool logSuspendedTransition = false;
-        bool logResumedTransition = false;
+        AntiLag2TransitionReason reason = AntiLag2TransitionReason::None;
+        bool activeCallSpot = false;
+        bool markSuspendedNoDriverCall = false;
+    };
+
+    struct TransitionLog
+    {
+        TransitionLogKind kind = TransitionLogKind::None;
+        AntiLag2TransitionReason reason = AntiLag2TransitionReason::None;
+        UpdateAction failedAction = UpdateAction::Skip;
+        bool currentlySuspended = false;
+        uint64_t suppressedTransitions = 0;
+        uint64_t nextRetryDelayMs = 0;
+        AntiLag2PacingCounters counters {};
     };
 
     static constexpr uint64_t kCallSpotSwitchThreshold = 20;
+    static constexpr uint64_t kInitialInfoTransitionBudget = 8;
+    static constexpr uint64_t kSummaryIntervalMs = 10'000;
+    static constexpr uint64_t kInitialRetryBackoffMs = 250;
+    static constexpr uint64_t kMaxRetryBackoffMs = 5'000;
 
     static bool CanLimitFps(bool desiredEnabled, bool externalFgGenerating)
     {
@@ -376,7 +465,8 @@ class AntiLag2ExternalFgPacingController
 
     static bool ShouldForwardAsyncFrameType(bool externalFgGenerating) { return !externalFgGenerating; }
 
-    SleepDecision OnSleep(bool desiredEnabled, unsigned int desiredMaxFps, bool externalFgGenerating)
+    SleepPlan OnSleep(bool desiredEnabled, unsigned int desiredMaxFps,
+                      const ExternalFrameGenerationActivity& externalFg, uint64_t nowMs)
     {
         _lastSleepFramecount = _simulationFramecount;
 
@@ -385,12 +475,13 @@ class AntiLag2ExternalFgPacingController
             _currentCallSpot = CallSpot::SleepCall;
 
         if (_currentCallSpot == CallSpot::SleepCall)
-            return EvaluatePacing(desiredEnabled, desiredMaxFps, externalFgGenerating);
+            return PlanPacing(desiredEnabled, desiredMaxFps, externalFg, nowMs);
 
         return {};
     }
 
-    SleepDecision OnSimulationStart(bool desiredEnabled, unsigned int desiredMaxFps, bool externalFgGenerating)
+    SleepPlan OnSimulationStart(bool desiredEnabled, unsigned int desiredMaxFps,
+                                const ExternalFrameGenerationActivity& externalFg, uint64_t nowMs)
     {
         ++_simulationFramecount;
 
@@ -400,19 +491,116 @@ class AntiLag2ExternalFgPacingController
             _currentCallSpot = CallSpot::SleepCall;
 
         if (_currentCallSpot == CallSpot::SimulationStart)
-            return EvaluatePacing(desiredEnabled, desiredMaxFps, externalFgGenerating);
+            return PlanPacing(desiredEnabled, desiredMaxFps, externalFg, nowMs);
 
         return {};
     }
 
-    // Presenter-thread observation hook: updates only the lock-free suspended indicator and NEVER invokes
-    // Anti-Lag 2 driver updates or sleeps.
-    void ObservePresenterState(bool desiredEnabled, bool externalFgGenerating)
+    TransitionLog CompleteUpdate(const SleepPlan& plan, bool driverSucceeded, uint64_t nowMs)
     {
-        _suspended.store(ShouldSuspendPacing(desiredEnabled, externalFgGenerating), std::memory_order_release);
+        TransitionLog log {};
+        if (!plan.activeCallSpot)
+            return log;
+
+        if (plan.action != UpdateAction::Skip)
+        {
+            if (!driverSucceeded)
+            {
+                const uint32_t shift = (std::min)(_consecutiveFailures, 5u);
+                const uint64_t delay = (std::min)(kInitialRetryBackoffMs << shift, kMaxRetryBackoffMs);
+                if (_consecutiveFailures < 32u)
+                    ++_consecutiveFailures;
+                _retryAction = plan.action;
+                _nextRetryAtMs = nowMs + delay;
+                ++_driverFailures;
+                _driverFailuresAtomic.store(_driverFailures, std::memory_order_release);
+                PublishState();
+
+                log.kind = TransitionLogKind::WarnDriverFailure;
+                log.reason = plan.reason;
+                log.failedAction = plan.action;
+                log.currentlySuspended = _pacingSuspended;
+                log.nextRetryDelayMs = delay;
+                log.counters = CountersSnapshot();
+                return log;
+            }
+
+            ClearRetryBackoff();
+
+            if (plan.action == UpdateAction::DisableDriver)
+            {
+                _driverEnabled = false;
+                _driverMaxFps = 0;
+
+                if (plan.desiredEnabled && !_pacingSuspended)
+                {
+                    _pacingSuspended = true;
+                    PublishState();
+                    ++_suspensions;
+                    _suspensionsAtomic.store(_suspensions, std::memory_order_release);
+                    return RecordTransition(TransitionLogKind::InfoSuspended, AntiLag2TransitionReason::Generating,
+                                            nowMs);
+                }
+
+                if (!plan.desiredEnabled && _pacingSuspended)
+                {
+                    _pacingSuspended = false;
+                    PublishState();
+                }
+            }
+            else if (plan.action == UpdateAction::Pace)
+            {
+                _driverEnabled = plan.updateEnabled;
+                _driverMaxFps = plan.updateMaxFps;
+
+                if (_pacingSuspended)
+                {
+                    _pacingSuspended = false;
+                    PublishState();
+                    if (plan.updateEnabled)
+                    {
+                        ++_resumes;
+                        _resumesAtomic.store(_resumes, std::memory_order_release);
+                        return RecordTransition(TransitionLogKind::InfoResumed, plan.reason, nowMs);
+                    }
+                }
+            }
+        }
+        else
+        {
+            if (plan.markSuspendedNoDriverCall && !_pacingSuspended)
+            {
+                _pacingSuspended = true;
+                PublishState();
+                ++_suspensions;
+                _suspensionsAtomic.store(_suspensions, std::memory_order_release);
+                return RecordTransition(TransitionLogKind::InfoSuspended, AntiLag2TransitionReason::Generating, nowMs);
+            }
+
+            if (!plan.desiredEnabled && _pacingSuspended && plan.reason == AntiLag2TransitionReason::Generating)
+            {
+                _pacingSuspended = false;
+                PublishState();
+            }
+        }
+
+        return MaybeFlushSummary(nowMs);
     }
 
-    bool IsSuspended() const { return _suspended.load(std::memory_order_acquire); }
+    AntiLag2PacingState PacingState() const { return _pacingStateAtomic.load(std::memory_order_acquire); }
+
+    bool IsSuspended() const { return PacingState() != AntiLag2PacingState::Active; }
+
+    bool IsRestoreRetryPending() const { return PacingState() == AntiLag2PacingState::PausedRetryingRestore; }
+
+    AntiLag2PacingCounters Counters() const
+    {
+        return {
+            _suspensionsAtomic.load(std::memory_order_acquire),
+            _resumesAtomic.load(std::memory_order_acquire),
+            _driverFailuresAtomic.load(std::memory_order_acquire),
+        };
+    }
 
     CallSpot CurrentCallSpot() const { return _currentCallSpot; }
 
@@ -425,69 +613,145 @@ class AntiLag2ExternalFgPacingController
         _currentCallSpot = CallSpot::SimulationStart;
         _driverEnabled = false;
         _driverMaxFps = 0;
-        _wasSuspendedOnGameThread = false;
-        _loggedSuspendedOnce = false;
-        _suspended.store(false, std::memory_order_release);
+        _pacingSuspended = false;
+        _suspensions = 0;
+        _resumes = 0;
+        _driverFailures = 0;
+        _totalTransitions = 0;
+        _suppressedTransitions = 0;
+        _lastInfoLogMs = 0;
+        _lastSuppressedReason = AntiLag2TransitionReason::None;
+        ClearRetryBackoff();
+        PublishState();
+        _suspensionsAtomic.store(0, std::memory_order_release);
+        _resumesAtomic.store(0, std::memory_order_release);
+        _driverFailuresAtomic.store(0, std::memory_order_release);
     }
 
   private:
-    SleepDecision EvaluatePacing(bool desiredEnabled, unsigned int desiredMaxFps, bool externalFgGenerating)
+    void PublishState()
     {
-        SleepDecision decision {};
+        const bool retryingRestore = _pacingSuspended && _retryAction == UpdateAction::Pace && _consecutiveFailures > 0;
+        const auto state = !_pacingSuspended ? AntiLag2PacingState::Active
+                           : retryingRestore ? AntiLag2PacingState::PausedRetryingRestore
+                                             : AntiLag2PacingState::PausedForExternalFg;
+        _pacingStateAtomic.store(state, std::memory_order_release);
+    }
 
-        if (externalFgGenerating)
+    void ClearRetryBackoff()
+    {
+        _consecutiveFailures = 0;
+        _nextRetryAtMs = 0;
+        _retryAction = UpdateAction::Skip;
+        PublishState();
+    }
+
+    bool IsRetryBackedOff(UpdateAction action, uint64_t nowMs) const
+    {
+        return _retryAction == action && _consecutiveFailures > 0 && nowMs < _nextRetryAtMs;
+    }
+
+    AntiLag2PacingCounters CountersSnapshot() const { return { _suspensions, _resumes, _driverFailures }; }
+
+    SleepPlan PlanPacing(bool desiredEnabled, unsigned int desiredMaxFps,
+                         const ExternalFrameGenerationActivity& externalFg, uint64_t nowMs)
+    {
+        SleepPlan plan {};
+        plan.activeCallSpot = true;
+        plan.desiredEnabled = desiredEnabled;
+
+        if (externalFg.generating)
         {
-            const bool nowSuspended = desiredEnabled;
-            _suspended.store(nowSuspended, std::memory_order_release);
-
-            if (nowSuspended && !_wasSuspendedOnGameThread)
-            {
-                _wasSuspendedOnGameThread = true;
-                if (!_loggedSuspendedOnce)
-                {
-                    _loggedSuspendedOnce = true;
-                    decision.logSuspendedOnce = true;
-                }
-                else
-                {
-                    decision.logSuspendedTransition = true;
-                }
-            }
-            else if (!nowSuspended)
-            {
-                _wasSuspendedOnGameThread = false;
-            }
+            plan.reason = AntiLag2TransitionReason::Generating;
 
             if (_driverEnabled || _driverMaxFps != 0)
             {
-                _driverEnabled = false;
-                _driverMaxFps = 0;
-                decision.action = UpdateAction::DisableDriver;
-                decision.updateEnabled = false;
-                decision.updateMaxFps = 0;
-            }
-            else
-            {
-                decision.action = UpdateAction::Skip;
+                if (_retryAction != UpdateAction::DisableDriver)
+                    ClearRetryBackoff();
+
+                if (IsRetryBackedOff(UpdateAction::DisableDriver, nowMs))
+                {
+                    plan.action = UpdateAction::Skip;
+                    return plan;
+                }
+
+                plan.action = UpdateAction::DisableDriver;
+                plan.updateEnabled = false;
+                plan.updateMaxFps = 0;
+                return plan;
             }
 
-            return decision;
+            ClearRetryBackoff();
+            plan.action = UpdateAction::Skip;
+            plan.markSuspendedNoDriverCall = desiredEnabled && !_pacingSuspended;
+            return plan;
         }
 
-        _suspended.store(false, std::memory_order_release);
-        if (_wasSuspendedOnGameThread)
+        plan.reason = externalFg.stale ? AntiLag2TransitionReason::StaleReport : AntiLag2TransitionReason::Stopped;
+
+        if (_retryAction != UpdateAction::Pace)
+            ClearRetryBackoff();
+
+        if (IsRetryBackedOff(UpdateAction::Pace, nowMs))
         {
-            _wasSuspendedOnGameThread = false;
-            if (desiredEnabled)
-                decision.logResumedTransition = true;
+            plan.action = UpdateAction::Skip;
+            return plan;
         }
 
-        _driverEnabled = desiredEnabled;
-        _driverMaxFps = desiredMaxFps;
-        decision.action = UpdateAction::Pace;
-        decision.updateEnabled = desiredEnabled;
-        decision.updateMaxFps = desiredMaxFps;
-        return decision;
+        plan.action = UpdateAction::Pace;
+        plan.updateEnabled = desiredEnabled;
+        plan.updateMaxFps = desiredMaxFps;
+        return plan;
+    }
+
+    TransitionLog RecordTransition(TransitionLogKind kind, AntiLag2TransitionReason reason, uint64_t nowMs)
+    {
+        TransitionLog log {};
+        log.reason = reason;
+        log.currentlySuspended = _pacingSuspended;
+        log.counters = CountersSnapshot();
+
+        ++_totalTransitions;
+        if (_totalTransitions <= kInitialInfoTransitionBudget)
+        {
+            _lastInfoLogMs = nowMs;
+            log.kind = kind;
+            return log;
+        }
+
+        if (nowMs >= _lastInfoLogMs && nowMs - _lastInfoLogMs >= kSummaryIntervalMs)
+        {
+            log.kind = TransitionLogKind::InfoSummary;
+            log.suppressedTransitions = _suppressedTransitions + 1;
+            _suppressedTransitions = 0;
+            _lastSuppressedReason = AntiLag2TransitionReason::None;
+            _lastInfoLogMs = nowMs;
+            return log;
+        }
+
+        ++_suppressedTransitions;
+        _lastSuppressedReason = reason;
+        log.kind = TransitionLogKind::None;
+        return log;
+    }
+
+    TransitionLog MaybeFlushSummary(uint64_t nowMs)
+    {
+        TransitionLog log {};
+        if (_suppressedTransitions == 0)
+            return log;
+        if (nowMs < _lastInfoLogMs || nowMs - _lastInfoLogMs < kSummaryIntervalMs)
+            return log;
+
+        log.kind = TransitionLogKind::InfoSummary;
+        log.reason = _lastSuppressedReason;
+        log.currentlySuspended = _pacingSuspended;
+        log.suppressedTransitions = _suppressedTransitions;
+        log.counters = CountersSnapshot();
+        _suppressedTransitions = 0;
+        _lastSuppressedReason = AntiLag2TransitionReason::None;
+        _lastInfoLogMs = nowMs;
+        return log;
     }
 
     uint64_t _lastSleepFramecount = 0;
@@ -495,7 +759,19 @@ class AntiLag2ExternalFgPacingController
     CallSpot _currentCallSpot = CallSpot::SimulationStart;
     bool _driverEnabled = false;
     unsigned int _driverMaxFps = 0;
-    bool _wasSuspendedOnGameThread = false;
-    bool _loggedSuspendedOnce = false;
-    std::atomic<bool> _suspended { false };
+    bool _pacingSuspended = false;
+    uint64_t _suspensions = 0;
+    uint64_t _resumes = 0;
+    uint64_t _driverFailures = 0;
+    uint64_t _totalTransitions = 0;
+    uint64_t _suppressedTransitions = 0;
+    uint64_t _lastInfoLogMs = 0;
+    AntiLag2TransitionReason _lastSuppressedReason = AntiLag2TransitionReason::None;
+    uint32_t _consecutiveFailures = 0;
+    uint64_t _nextRetryAtMs = 0;
+    UpdateAction _retryAction = UpdateAction::Skip;
+    std::atomic<AntiLag2PacingState> _pacingStateAtomic { AntiLag2PacingState::Active };
+    std::atomic<uint64_t> _suspensionsAtomic { 0 };
+    std::atomic<uint64_t> _resumesAtomic { 0 };
+    std::atomic<uint64_t> _driverFailuresAtomic { 0 };
 };

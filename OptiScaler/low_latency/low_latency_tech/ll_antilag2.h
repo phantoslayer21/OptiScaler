@@ -24,7 +24,7 @@ class AntiLag2 : public LowLatencyTech
     AntiLag2ExternalFgPacingController pacing_controller {};
 
     unsigned int desired_max_fps() const;
-    HRESULT apply_pacing_decision(const AntiLag2ExternalFgPacingController::SleepDecision& decision);
+    HRESULT execute_pacing_plan(const AntiLag2ExternalFgPacingController::SleepPlan& plan, uint64_t nowMs);
 
   public:
     AntiLag2() : LowLatencyTech() {}
@@ -38,7 +38,6 @@ class AntiLag2 : public LowLatencyTech
     void set_fg_type(bool interpolated, uint64_t frame_id) override;
     void set_low_latency_override(ForceReflex low_latency_override) override
     {
-        this->low_latency_override = low_latency_override;
         al2_low_latency_override.store(low_latency_override, std::memory_order_release);
     };
     void set_effective_fg_state(bool effective_fg_state) override { this->effective_fg_state = effective_fg_state; };
@@ -50,12 +49,9 @@ class AntiLag2 : public LowLatencyTech
                                                    : al2_low_latency_enabled.load(std::memory_order_acquire);
     };
 
-    void observe_presenter_state(bool externalFgGenerating)
-    {
-        pacing_controller.ObservePresenterState(is_enabled(), externalFgGenerating);
-    }
-
     bool is_pacing_suspended() const { return pacing_controller.IsSuspended(); }
+    AntiLag2PacingState pacing_state() const { return pacing_controller.PacingState(); }
+    AntiLag2PacingCounters pacing_counters() const { return pacing_controller.Counters(); }
 
     void get_sleep_status(SleepParams* sleep_params) override;
     void set_sleep_mode(SleepMode* sleep_mode) override;
