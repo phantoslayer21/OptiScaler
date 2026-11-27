@@ -576,6 +576,7 @@ void ReflexHooks::update(bool fgActive, bool isVulkan, ExternalFrameGenerationAc
     {
         lastFgNumFramesToGenerate = _FgNumFramesToGenerate;
         setFPSLimit(currentFps);
+        lastFps = currentFps;
 
         if (_FgNumFramesToGenerate == 0)
             LOG_DEBUG("DLSS FG no longer detected");

@@ -847,7 +847,6 @@ static VkResult hkvkQueuePresentKHR(VkQueue queue, const VkPresentInfoKHR* pPres
     }
 
     // original call
-    PluginApi::NoteSwapChainCreation();
     ScopedVulkanCreatingSC scopedVulkanCreatingSC {};
     VkResult result;
 
@@ -879,6 +878,8 @@ static VkResult hkvkCreateSwapchainKHR(VkDevice device, const VkSwapchainCreateI
 {
     if (FromFGOutput(_ReturnAddress()))
         return o_CreateSwapchainKHR(device, pCreateInfo, pAllocator, pSwapchain);
+
+    PluginApi::NoteSwapChainCreation();
 
     LOG_FUNC();
 

@@ -1237,7 +1237,7 @@ bool InputCommon::dlssg_types_presents()
 {
     auto fgOutput = State::Instance().activeFgOutput;
 
-    return !PluginApi::ExternalFrameGeneration().generating && activeOutput == LowLatencyMode::AntiLag2 &&
+    return !PluginApi::HasExternalFrameGeneration() && activeOutput == LowLatencyMode::AntiLag2 &&
            fgOutput != FGOutput::FSRFG && fgOutput != FGOutput::XeFG &&
            State::Instance().dlssgDetectedInterpolationCount > 0;
 }

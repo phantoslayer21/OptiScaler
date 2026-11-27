@@ -40,10 +40,7 @@ std::vector<std::shared_ptr<PluginTab>> _cards; // Custom tab cards, name is the
 std::vector<std::shared_ptr<PluginTab>> _frameGenSections;
 std::mutex _mutex;
 
-std::mutex _frameGenMutex;
-ExternalFrameGenerationOwner _frameGenOwner;
-PluginApi::FrameGenerationReport _frameGenReport;
-ULONGLONG _frameGenReportedAt = 0;
+ExternalFrameGenerationState _frameGenState;
 
 // The upscaler a plugin runs itself (ReportUpscaler)
 struct ReportedUpscalerState
@@ -262,31 +259,11 @@ bool Api_ReportFrameGeneration(OptiPlugin* plugin, const char* name, const char*
     if (plugin == nullptr)
         return false;
 
-    std::lock_guard<std::mutex> lock(_frameGenMutex);
-    if (name == nullptr || *name == '\0')
-    {
-        if (!_frameGenOwner.Release(plugin))
-            return false;
-        _frameGenReport = {};
-        _frameGenReportedAt = 0;
-        return true;
-    }
-
-    // Construct the report before acquiring ownership so allocation failure leaves ownership unchanged.
-    const auto validRate = [](float rate) {
-        return rate > 0.0f && rate <= std::numeric_limits<float>::max() ? rate : 0.0f;
-    };
-    PluginApi::FrameGenerationReport report = { name, state != nullptr ? state : "", text != nullptr ? text : "",
-                        input != nullptr ? input : "", validRate(displayedFps), validRate(baseFps), generating };
-    const auto claim = _frameGenOwner.Claim(plugin);
+    const auto claim =
+        _frameGenState.Report(plugin, name, state, text, input, displayedFps, baseFps, generating, GetTickCount64());
     if (claim == ExternalFrameGenerationOwner::ClaimResult::SwapChainStarted)
         LOG_WARN("[{}] External FG claim declined because swap-chain creation has already started", plugin->name);
-    if (claim != ExternalFrameGenerationOwner::ClaimResult::Accepted)
-        return false;
-
-    _frameGenReport = std::move(report);
-    _frameGenReportedAt = GetTickCount64();
-    return true;
+    return claim == ExternalFrameGenerationOwner::ClaimResult::Accepted;
 }
 
 void Api_ReportUpscaler(OptiPlugin* plugin, const char* name, float gpuTimeMs)
@@ -441,6 +418,7 @@ bool Api_SetStreamlineCallback(OptiPlugin* plugin, OptiStreamlineHookedFn hooked
     if (plugin == nullptr)
         return false;
 
+    auto gate = _frameGenState.AcquireInstallGate();
     std::lock_guard<std::recursive_mutex> lock(_slMutex);
 
     auto* entry = FindStreamlineRoutes(plugin);
@@ -951,7 +929,13 @@ void PluginApi::InitPlugin(HMODULE module, PFN_OptiPluginInit init, const std::f
     LOG_INFO("Initializing plugin API for {}", plugin->name);
 
     bool accepted = false;
-    const bool finished = CallInit(init, &_api, plugin, &accepted);
+    bool finished = false;
+    {
+        auto gate = _frameGenState.AcquireInstallGate();
+        finished = CallInit(init, &_api, plugin, &accepted);
+        if (!finished || !accepted)
+            Api_ReportFrameGeneration(plugin, nullptr, nullptr, nullptr, nullptr, 0.0f, 0.0f, false);
+    }
 
     if (finished && accepted)
         return;
@@ -961,7 +945,6 @@ void PluginApi::InitPlugin(HMODULE module, PFN_OptiPluginInit init, const std::f
     else
         LOG_INFO("[{}] Declined the plugin API", plugin->name);
 
-    Api_ReportFrameGeneration(plugin, nullptr, nullptr, nullptr, nullptr, 0.0f, 0.0f, false);
     std::lock_guard<std::mutex> lock(_mutex);
     std::erase_if(_tabs, [plugin](const auto& tab) { return tab->plugin == plugin; });
     std::erase_if(_cards, [plugin](const auto& card) { return card->plugin == plugin; });
@@ -1013,46 +996,18 @@ bool PluginApi::DrawCustomCards(float menuScale, ImVec4 (*colorMap)(const ImVec4
 
 ExternalFrameGenerationActivity PluginApi::ExternalFrameGeneration()
 {
-    std::lock_guard<std::mutex> lock(_frameGenMutex);
-    return ExternalFrameGenerationActivity::FromReport(
-        _frameGenReport.generating && IsExternalFrameGenerationFresh(_frameGenReportedAt, GetTickCount64()),
-        _frameGenReport.displayedFps, _frameGenReport.baseFps);
+    return _frameGenState.Activity(GetTickCount64());
 }
 
-bool PluginApi::HasExternalFrameGeneration()
-{
-    std::lock_guard<std::mutex> lock(_frameGenMutex);
-    return _frameGenOwner.HasPlugin();
-}
+bool PluginApi::HasExternalFrameGeneration() { return _frameGenState.HasOwner(); }
 
-bool PluginApi::ReserveNativeFrameGeneration()
-{
-    std::lock_guard<std::mutex> lock(_frameGenMutex);
-    return _frameGenOwner.ReserveNative();
-}
+bool PluginApi::ReserveNativeFrameGeneration() { return _frameGenState.ReserveNative(); }
 
-void PluginApi::NoteSwapChainCreation()
-{
-    std::lock_guard<std::mutex> lock(_frameGenMutex);
-    _frameGenOwner.NoteSwapChainCreation();
-}
+void PluginApi::NoteSwapChainCreation() { _frameGenState.NoteSwapChainCreation(); }
 
 PluginApi::FrameGenerationReport PluginApi::ReportedFrameGeneration()
 {
-    std::lock_guard<std::mutex> lock(_frameGenMutex);
-    auto report = _frameGenReport;
-    if (!IsExternalFrameGenerationFresh(_frameGenReportedAt, GetTickCount64()))
-    {
-        report.displayedFps = 0.0f;
-        report.baseFps = 0.0f;
-        if (report.generating)
-        {
-            report.generating = false;
-            report.state = "Waiting";
-            report.text.clear();
-        }
-    }
-    return report;
+    return _frameGenState.Snapshot(GetTickCount64());
 }
 
 void PluginApi::DrawFrameGenSections(float menuScale, ImVec4 (*colorMap)(const ImVec4&))
@@ -1088,6 +1043,7 @@ bool PluginApi::ReportedUpscaler(std::string* name, float* gpuTimeMs)
 
 void PluginApi::OnInterposerHooked(HMODULE module, uint32_t major, uint32_t minor, uint32_t patch)
 {
+    auto gate = _frameGenState.AcquireInstallGate();
     std::lock_guard<std::recursive_mutex> lock(_slMutex);
 
     _slModule = module;

@@ -375,8 +375,9 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
 
     InputCommon::update(externalFg);
 
-    // External FG presents on its own queue and thread. Leave the game's upscaler queries alone here.
-    if (!externalFg.generating && willPresent && (fg == nullptr || !fg->IsActive() || fg->IsPaused()))
+    // External FG presents on its own queue and thread. Leave the game's upscaler queries alone while an external
+    // plugin owns FG, even across real-only / waiting transitions.
+    if (!PluginApi::HasExternalFrameGeneration() && willPresent && (fg == nullptr || !fg->IsActive() || fg->IsPaused()))
     {
         if (auto currentFeature = State::Instance().currentFeature; currentFeature != nullptr)
         {

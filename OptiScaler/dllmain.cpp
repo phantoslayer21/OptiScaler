@@ -246,11 +246,24 @@ static void RegisterLoadedAsi(const std::filesystem::path& path)
     state.loadedAsiPlugins.push_back({ name, version });
 }
 
+static bool CallPrepareAsi(PFN_OptiPluginPrepareASI prepare)
+{
+    __try
+    {
+        prepare();
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
 static void PrepareAsiPlugin(HMODULE module)
 {
     auto prepare = (PFN_OptiPluginPrepareASI) KernelBaseProxy::GetProcAddress_()(module, OPTI_PLUGIN_PREPARE_ASI_NAME);
-    if (prepare != nullptr)
-        prepare();
+    if (prepare != nullptr && !CallPrepareAsi(prepare))
+        LOG_ERROR("ASI plugin crashed in {}", OPTI_PLUGIN_PREPARE_ASI_NAME);
 }
 
 void LoadAsiPlugins()

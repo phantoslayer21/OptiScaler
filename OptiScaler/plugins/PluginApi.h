@@ -31,13 +31,7 @@ class PluginApi
     // The upscaler a plugin reported in the last half second (ReportUpscaler), false when there is none
     static bool ReportedUpscaler(std::string* name, float* gpuTimeMs);
 
-    struct FrameGenerationReport
-    {
-        std::string name, state, text, input;
-        float displayedFps = 0.0f;
-        float baseFps = 0.0f;
-        bool generating = false;
-    };
+    using FrameGenerationReport = ExternalFrameGenerationReport;
 
     static FrameGenerationReport ReportedFrameGeneration();
     static ExternalFrameGenerationActivity ExternalFrameGeneration();

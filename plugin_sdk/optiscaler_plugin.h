@@ -226,11 +226,12 @@ extern "C"
         // Version 6 -------------------------------------------------------------------------------------------
 
         // Claims the host's FG output for this plugin. Repeat to update the status and output/base display rates
-        // (frames/second, 0 if unknown). A null name stops reporting activity. Strings are copied; state is the short
-        // sidebar label, text is the detailed status, input is the game's FG interface name (may be null).
-        // Returns false if the output is owned by another plugin or native FG already reserved it. A plugin must
-        // obtain the claim before installing FG hooks. Ownership lasts until the process exits, including when the
-        // plugin is off. Active status and rates expire if updates stop. Call from any thread.
+        // (frames/second, 0 if unknown). Passing a null or empty name releases the plugin's claim and clears its
+        // report. Strings are copied; state is the short sidebar label, text is the detailed status, input is the
+        // game's FG interface name (may be null). Returns false if the output is owned by another plugin, native FG
+        // already reserved it, or swap-chain creation already began. A plugin must obtain the claim before installing
+        // FG hooks. Ownership lasts until the plugin releases it or the process exits (the host also releases it if
+        // OptiPluginInit fails or returns false). Active status and rates expire if updates stop. Call from any thread.
         bool (*ReportFrameGeneration)(OptiPlugin* plugin, const char* name, const char* state, const char* text,
                                       const char* input, float displayedFps, float baseFps, bool generating);
 
