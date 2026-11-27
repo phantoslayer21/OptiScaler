@@ -61,4 +61,13 @@ This branch is OptiScaler with a few changes for the WrongGPU upscaler. It is bu
    `RegisterFrameGenSection` adds controls below the Frame Gen tab's input and output rows with the existing
    plugin widgets.
 
+8. **D3D12 tearing overlay composition and presenter latency fixes.** When an external FG plugin owns a D3D12
+   tearing flip swap chain, `WrappedIDXGISwapChain4` provides shadow composition buffers so `MenuOverlayDx`
+   composites menu blur and ImGui onto the shadow image and atomically copies the finished image into the real
+   back buffer in the same command list before `Present`, keeping the live back buffer from ever holding an
+   un-overlaid frame. `MenuOverlayDx` rotates across all 16 command allocators and blur SRV slots rather than
+   stalling on 3-buffer wraparound behind pending producer fences, `ImGui_ImplDX12` records font/texture uploads
+   inline on the menu command list without blocking the present queue, optional input-module probing is
+   throttled, and the Low Latency active input/output rows wrap cleanly inside the Latency tab.
+
 Nothing else is changed. WrongGPU itself is a separate program; it is not part of this repository.

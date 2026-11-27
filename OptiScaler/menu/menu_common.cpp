@@ -7011,21 +7011,21 @@ void MenuCommon::RenderLowLatencySettings(RenderMenuContext& ctx)
 
         ImGui::TableNextColumn();
 
-        ImGui::Text("Active input: %s", GetMenuOptionLabel(lowLatencyInput, activeInput).c_str());
+        ImGui::TextWrapped("Active input: %s", GetMenuOptionLabel(lowLatencyInput, activeInput).c_str());
 
         ImGui::TableNextColumn();
 
         if (al2PausedForExternalFg)
         {
-            ImGui::Text("Active output: %s (Paused: %llu/%llu%s)",
-                        GetMenuOptionLabel(lowLatencyOutput, activeOutput).c_str(),
-                        static_cast<unsigned long long>(al2Counters.suspensions),
-                        static_cast<unsigned long long>(al2Counters.resumes),
-                        al2Counters.driverFailures > 0 ? ", err" : "");
+            ImGui::TextWrapped("Active output: %s (Paused: %llu/%llu%s)",
+                               GetMenuOptionLabel(lowLatencyOutput, activeOutput).c_str(),
+                               static_cast<unsigned long long>(al2Counters.suspensions),
+                               static_cast<unsigned long long>(al2Counters.resumes),
+                               al2Counters.driverFailures > 0 ? ", err" : "");
         }
         else
         {
-            ImGui::Text("Active output: %s", GetMenuOptionLabel(lowLatencyOutput, activeOutput).c_str());
+            ImGui::TextWrapped("Active output: %s", GetMenuOptionLabel(lowLatencyOutput, activeOutput).c_str());
         }
 
         ImGui::EndTable();
