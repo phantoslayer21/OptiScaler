@@ -42,7 +42,7 @@ extern "C"
 {
 #endif
 
-#define OPTI_PLUGIN_API_VERSION 6
+#define OPTI_PLUGIN_API_VERSION 7
 
     // Handle of the calling plugin, given to OptiPluginInit
     typedef struct OptiPlugin OptiPlugin;
@@ -88,6 +88,47 @@ extern "C"
         // The game released the feature (or OptiScaler shuts down).
         void (*release)(void* userData, void* context);
     } OptiNgxRayReconstruction;
+
+    // Version 7: who shows the host's overlay layer (menu, sidebar, FPS overlay, notifications) to the player
+    // (ReportOverlayVisibility).
+    typedef enum OptiOverlayVisibility
+    {
+        // The host's own Present output is what the player sees, so the host draws its layer there (the default,
+        // and what every plugin before version 7 gets).
+        OptiOverlay_HostPresent = 0,
+        // The plugin shows the images itself (the host's Present output is not shown) and composites every layer
+        // RenderOverlayLayer gives it onto every image it shows. Repeat at least every 100 ms: the host treats the
+        // layer as visible only while the last report is younger than 250 ms.
+        OptiOverlay_Shown = 1,
+        // The plugin shows the images itself and cannot show the layer (reason says why). The menu then refuses to
+        // open and never blocks input.
+        OptiOverlay_Hidden = 2,
+    } OptiOverlayVisibility;
+
+    // Version 7: the target RenderOverlayLayer draws into.
+    typedef struct OptiOverlayLayerTarget
+    {
+        uint32_t size;   // sizeof(OptiOverlayLayerTarget)
+        uint32_t format; // DXGI_FORMAT of texture: R8G8B8A8_UNORM, B8G8R8A8_UNORM or R16G16B16A16_FLOAT
+        uint32_t width;  // texture size; the swap chain's size
+        uint32_t height;
+        void* hwnd;      // HWND of the game window the images are shown in
+        void* texture;   // ID3D12Resource* on the game's device, render target allowed, state COMMON before and after
+        void* queue;     // ID3D12CommandQueue* (direct) of the plugin on the game's device; the host executes on it
+        void* fence;     // ID3D12Fence* of the plugin; the host signals fenceValue on queue after the layer
+        uint64_t fenceValue; // greater than every value given before
+        // Set by the host when it drew: the part of the texture that has content (pixels, right and bottom
+        // exclusive); everything outside it is transparent.
+        int32_t contentLeft, contentTop, contentRight, contentBottom;
+    } OptiOverlayLayerTarget;
+
+    // Version 7: RenderOverlayLayer results.
+    typedef enum OptiOverlayLayerResult
+    {
+        OptiOverlayLayer_Failed = 0, // nothing queued, fence not signalled (the host cannot draw yet, or a bad target)
+        OptiOverlayLayer_Empty = 1,  // the layer has nothing to show this frame; nothing queued, fence not signalled
+        OptiOverlayLayer_Drawn = 2,  // queued; the layer is complete when fence reaches fenceValue
+    } OptiOverlayLayerResult;
 
     typedef enum OptiLogLevel
     {
@@ -238,6 +279,25 @@ extern "C"
         // Draws with the usual plugin widgets below the input/output rows of the Frame Gen tab, whether or not the
         // plugin owns the FG output. One callback per plugin. The callback draws its content inside the host card.
         bool (*RegisterFrameGenSection)(OptiPlugin* plugin, OptiDrawTabFn draw, void* userData);
+
+        // Version 7 -------------------------------------------------------------------------------------------
+
+        // For a plugin that owns the FG output and shows the images itself (a presenter that does not present the
+        // host's swap chain, so the host's Present never runs or is never seen). Call once per game frame, on the
+        // thread that presents the game's frames, instead of the host's Present. The host runs its overlay frame
+        // (menu key and menu input, FPS overlay, notifications) and, when there is something to show, draws the
+        // layer into target->texture: cleared to transparent, premultiplied alpha, in the colour encoding of the swap
+        // chain (gamma SDR, HDR10 PQ or linear scRGB, as the host draws onto the swap chain), on its own command list,
+        // executed on target->queue, then signals target->fence with target->fenceValue. Composite it with
+        // out = layer.rgb + image.rgb * (1 - layer.a) onto every image shown (real and generated), never onto
+        // frame generation's inputs. Returns an OptiOverlayLayerResult. Only the plugin that owns the FG output.
+        int32_t (*RenderOverlayLayer)(OptiPlugin* plugin, OptiOverlayLayerTarget* target);
+
+        // Who shows the host's overlay layer (OptiOverlayVisibility; reason may be null, copied). Only the plugin
+        // that owns the FG output; any thread. The menu opens and captures input only while the layer is visible:
+        // HostPresent, or Shown younger than 250 ms. Hidden or stale: the menu refuses to open (an open menu
+        // closes), input is never blocked, and the host logs why. Released with the FG output.
+        void (*ReportOverlayVisibility)(OptiPlugin* plugin, uint32_t visibility, const char* reason);
 
     } OptiPluginApi;
 

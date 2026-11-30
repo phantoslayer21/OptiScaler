@@ -4,6 +4,7 @@
 #include "ExternalFrameGeneration.h"
 
 #include "../../plugin_sdk/optiscaler_plugin.h"
+#include "../misc/WrongGpuOverlayLayer.h"
 
 #include <imgui/imgui.h>
 
@@ -36,6 +37,10 @@ class PluginApi
     static FrameGenerationReport ReportedFrameGeneration();
     static ExternalFrameGenerationActivity ExternalFrameGeneration();
     static bool HasExternalFrameGeneration();
+    // Plugin interface 7: whether the overlay layer (menu, sidebar, FPS overlay) is visible to the player; the menu
+    // opens and captures input only while it is. ShouldLogOverlayRefusal rate-limits the refusal line.
+    static WrongGpuOverlay::Decision OverlayLayerVisibility();
+    static bool ShouldLogOverlayRefusal(const std::string& reason);
     static void NoteSwapChainCreation();
     // Native FG keeps its reservation for the process because its swapchain can be recreated.
     static bool ReserveNativeFrameGeneration();

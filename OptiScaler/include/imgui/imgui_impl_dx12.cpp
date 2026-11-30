@@ -89,6 +89,10 @@ struct ImGui_ImplDX12_Data
     UINT                        numFramesInFlight;
     ImGui_ImplDX12_Texture      FontTexture;
     bool                        LegacySingleDescriptorUsed;
+    // WrongGPU edition: pipeline kept for a second render target format (ImGui_ImplDX12_SelectRenderTargetFormat)
+    ID3D12RootSignature*        pAltRootSignature;
+    ID3D12PipelineState*        pAltPipelineState;
+    DXGI_FORMAT                 AltRTVFormat;
 
     ImGui_ImplDX12_Data()       { memset((void*)this, 0, sizeof(*this)); }
 };
@@ -899,6 +903,9 @@ void    ImGui_ImplDX12_InvalidateDeviceObjects()
     bd->commandQueueOwned = false;
     SafeRelease(bd->pRootSignature);
     SafeRelease(bd->pPipelineState);
+    SafeRelease(bd->pAltRootSignature);
+    SafeRelease(bd->pAltPipelineState);
+    bd->AltRTVFormat = DXGI_FORMAT_UNKNOWN;
 
     // Destroy all textures
     for (ImTextureData* tex : ImGui::GetPlatformIO().Textures)
@@ -1023,6 +1030,44 @@ void ImGui_ImplDX12_Shutdown(bool shutdown_platform, bool invalidate)
     io.BackendRendererUserData = nullptr;
     io.BackendFlags &= ~(ImGuiBackendFlags_RendererHasVtxOffset | ImGuiBackendFlags_RendererHasTextures | ImGuiBackendFlags_RendererHasViewports);
     IM_DELETE(bd);
+}
+
+// WrongGPU edition: draws after this call go to render targets of `format` (the pipeline's RTV format must match).
+// Two formats are kept (the swap chain's and an overlay layer's); switching between them creates nothing new and
+// keeps every texture.
+bool ImGui_ImplDX12_SelectRenderTargetFormat(DXGI_FORMAT format)
+{
+    ImGui_ImplDX12_Data* bd = ImGui_ImplDX12_GetBackendData();
+    if (!bd || !bd->pd3dDevice || format == DXGI_FORMAT_UNKNOWN)
+        return false;
+    if (bd->RTVFormat == format && bd->pPipelineState)
+        return true;
+
+    if (bd->AltRTVFormat == format && bd->pAltPipelineState)
+    {
+        ID3D12RootSignature* rs = bd->pRootSignature;
+        ID3D12PipelineState* pso = bd->pPipelineState;
+        const DXGI_FORMAT current = bd->RTVFormat;
+        bd->pRootSignature = bd->pAltRootSignature;
+        bd->pPipelineState = bd->pAltPipelineState;
+        bd->RTVFormat = format;
+        bd->pAltRootSignature = rs;
+        bd->pAltPipelineState = pso;
+        bd->AltRTVFormat = pso ? current : DXGI_FORMAT_UNKNOWN;
+        return true;
+    }
+
+    // Keep the current pipeline as the alternative; with no pipeline set, CreateDeviceObjects creates only the root
+    // signature and the pipeline (it invalidates nothing).
+    SafeRelease(bd->pAltRootSignature);
+    SafeRelease(bd->pAltPipelineState);
+    bd->pAltRootSignature = bd->pRootSignature;
+    bd->pAltPipelineState = bd->pPipelineState;
+    bd->AltRTVFormat = bd->pPipelineState ? bd->RTVFormat : DXGI_FORMAT_UNKNOWN;
+    bd->pRootSignature = nullptr;
+    bd->pPipelineState = nullptr;
+    bd->RTVFormat = format;
+    return ImGui_ImplDX12_CreateDeviceObjects();
 }
 
 void ImGui_ImplDX12_NewFrame()

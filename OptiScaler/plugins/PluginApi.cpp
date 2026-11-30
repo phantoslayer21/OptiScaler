@@ -4,6 +4,8 @@
 
 #include "Config.h"
 #include "menu/menu_common.h"
+#include "menu/menu_overlay_dx.h"
+#include "misc/WrongGpuOverlayLayer.h"
 
 #include <imgui/imgui_internal.h>
 
@@ -41,6 +43,12 @@ std::vector<std::shared_ptr<PluginTab>> _frameGenSections;
 std::mutex _mutex;
 
 ExternalFrameGenerationState _frameGenState;
+
+// Plugin interface 7: is the overlay layer visible to the player (misc/WrongGpuOverlayLayer.h)
+WrongGpuOverlay::Gate _overlayGate;
+WrongGpuOverlay::RefusalLog _overlayRefusalLog;
+uint32_t _overlayLoggedVisibility = 0xFFFFFFFFu;
+std::mutex _overlayMutex;
 
 // The upscaler a plugin runs itself (ReportUpscaler)
 struct ReportedUpscalerState
@@ -263,7 +271,71 @@ bool Api_ReportFrameGeneration(OptiPlugin* plugin, const char* name, const char*
         _frameGenState.Report(plugin, name, state, text, input, displayedFps, baseFps, generating, GetTickCount64());
     if (claim == ExternalFrameGenerationOwner::ClaimResult::SwapChainStarted)
         LOG_WARN("[{}] External FG claim declined because swap-chain creation has already started", plugin->name);
+
+    // Plugin interface 7: the overlay gate follows the owner's reports (a plugin before 7 only sends these)
+    if (claim == ExternalFrameGenerationOwner::ClaimResult::Accepted)
+    {
+        std::lock_guard<std::mutex> lock(_overlayMutex);
+        if (name == nullptr || *name == '\0')
+        {
+            _overlayGate.Reset();
+            _overlayLoggedVisibility = 0xFFFFFFFFu;
+        }
+        else
+        {
+            _overlayGate.NoteFrameGenerationReport(generating, state != nullptr ? state : "",
+                                                   text != nullptr ? text : "");
+        }
+    }
+
     return claim == ExternalFrameGenerationOwner::ClaimResult::Accepted;
+}
+
+int32_t Api_RenderOverlayLayer(OptiPlugin* plugin, OptiOverlayLayerTarget* target)
+{
+    if (plugin == nullptr || target == nullptr || target->size < sizeof(OptiOverlayLayerTarget) ||
+        !_frameGenState.IsOwner(plugin))
+    {
+        return OptiOverlayLayer_Failed;
+    }
+
+    try
+    {
+        return MenuOverlayDx::RenderLayer(*target);
+    }
+    catch (...)
+    {
+        LOG_ERROR("[{}] Overlay layer failed", plugin->name);
+        return OptiOverlayLayer_Failed;
+    }
+}
+
+void Api_ReportOverlayVisibility(OptiPlugin* plugin, uint32_t visibility, const char* reason)
+{
+    if (plugin == nullptr || !_frameGenState.IsOwner(plugin))
+        return;
+
+    std::lock_guard<std::mutex> lock(_overlayMutex);
+    _overlayGate.Report(visibility, reason, GetTickCount64());
+
+    // One line per change of state (Shown is repeated every frame)
+    if (visibility != _overlayLoggedVisibility)
+    {
+        _overlayLoggedVisibility = visibility;
+        switch (visibility)
+        {
+        case OptiOverlay_HostPresent:
+            LOG_INFO("[{}] overlay layer: shown through OptiScaler's Present", plugin->name);
+            break;
+        case OptiOverlay_Shown:
+            LOG_INFO("[{}] overlay layer: shown by the plugin's presenter", plugin->name);
+            break;
+        default:
+            LOG_WARN("[{}] overlay layer: not visible ({})", plugin->name,
+                     reason != nullptr && *reason != '\0' ? reason : "no reason given");
+            break;
+        }
+    }
 }
 
 void Api_ReportUpscaler(OptiPlugin* plugin, const char* name, float gpuTimeMs)
@@ -823,6 +895,9 @@ const OptiPluginApi _api = {
 
     .ReportFrameGeneration = Api_ReportFrameGeneration,
     .RegisterFrameGenSection = Api_RegisterFrameGenSection,
+
+    .RenderOverlayLayer = Api_RenderOverlayLayer,
+    .ReportOverlayVisibility = Api_ReportOverlayVisibility,
 };
 
 // Runs one tab or card callback with the widget state set up, a crash in it disables that entry
@@ -1000,6 +1075,19 @@ ExternalFrameGenerationActivity PluginApi::ExternalFrameGeneration()
 }
 
 bool PluginApi::HasExternalFrameGeneration() { return _frameGenState.HasOwner(); }
+
+WrongGpuOverlay::Decision PluginApi::OverlayLayerVisibility()
+{
+    const bool owner = _frameGenState.HasOwner();
+    std::lock_guard<std::mutex> lock(_overlayMutex);
+    return _overlayGate.Evaluate(owner, GetTickCount64());
+}
+
+bool PluginApi::ShouldLogOverlayRefusal(const std::string& reason)
+{
+    std::lock_guard<std::mutex> lock(_overlayMutex);
+    return _overlayRefusalLog.Should(reason, GetTickCount64());
+}
 
 bool PluginApi::ReserveNativeFrameGeneration() { return _frameGenState.ReserveNative(); }
 

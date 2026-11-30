@@ -10769,6 +10769,26 @@ bool MenuCommon::RenderMenu()
 
     // 1) Collect timing and input state before any ImGui drawing.
     UpdateRenderTiming(ctx);
+
+    // WrongGPU edition, plugin interface 7: the menu opens and captures input only while the overlay layer is
+    // visible to the player (an external FG presenter that shows the images itself may not show it).
+    {
+        const auto overlay = PluginApi::OverlayLayerVisibility();
+        const auto tick = WrongGpuOverlay::ApplyMenuTick(_isVisible, inputMenu, overlay);
+        if (tick.refused)
+        {
+            inputMenu = false; // the key is used up: the menu stays closed and input is not blocked
+            if (PluginApi::ShouldLogOverlayRefusal(overlay.reason))
+                LOG_WARN("menu: not opened, {}", overlay.reason);
+        }
+        else if (tick.closed)
+        {
+            HideMenu();
+            if (PluginApi::ShouldLogOverlayRefusal(overlay.reason))
+                LOG_WARN("menu: closed, {}", overlay.reason);
+        }
+    }
+
     UpdateMenuInputMode(ctx);
     HandleMenuShortcuts(ctx);
 

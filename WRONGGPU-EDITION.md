@@ -70,4 +70,23 @@ This branch is OptiScaler with a few changes for the WrongGPU upscaler. It is bu
    inline on the menu command list without blocking the present queue, optional input-module probing is
    throttled, and the Low Latency active input/output rows wrap cleanly inside the Latency tab.
 
+9. **Plugin interface, version 7: the overlay layer for a plugin that shows the images itself.** A plugin that owns
+   the FG output and presents through a surface of its own (WrongGPU's HWFQ presenter never presents the swap chain
+   OptiScaler wraps) calls `RenderOverlayLayer` once per game frame instead of OptiScaler's Present: OptiScaler runs
+   its overlay frame there (menu key and menu input, FPS overlay, notifications) and draws the result into the
+   plugin's texture (cleared to transparent, premultiplied alpha, in the swap chain's colour encoding: SDR, HDR10 PQ
+   or scRGB) on its own command list executed on the plugin's queue, then signals the plugin's fence and reports the
+   drawn rectangle. The plugin composites it onto every image it shows, never onto frame generation's inputs. The
+   menu blur is off there (the layer has no game image to blur). `ReportOverlayVisibility` says who shows the layer:
+   OptiScaler's own Present (`HostPresent`, the default), the plugin (`Shown`, repeated at least every 100 ms), or
+   nobody (`Hidden`, with a reason). The menu opens and captures mouse, keyboard and cursor only while the layer is
+   visible (HostPresent, or Shown younger than 250 ms); otherwise the menu key does not open it, an open menu closes,
+   input is never blocked, and OptiScaler logs `menu: not opened, <reason>` (one line per reason, then at most one
+   per 5 s). A plugin before version 7 never reports visibility: while its last generating FG status names the
+   hardware flip queue (WrongGPU 0.7.0 RC builds send `Generating 4x, preset C, HWFQ`), the layer counts as not
+   visible; on DXGI it works as in version 6. `OptiScaler/misc/WrongGpuOverlayLayer.h` holds that logic;
+   `wronggpu-edition-tests/overlay_layer_test.cpp` tests it (menu key plus one render tick, both version pairings),
+   built and run by the `WrongGPU edition tests` workflow. `ImGui_ImplDX12_SelectRenderTargetFormat` keeps an ImGui
+   pipeline for a second render target format (an FP16 layer under an HDR10 swap chain).
+
 Nothing else is changed. WrongGPU itself is a separate program; it is not part of this repository.

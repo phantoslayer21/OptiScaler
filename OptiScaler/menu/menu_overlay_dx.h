@@ -5,6 +5,8 @@
 #include <d3d12.h>
 #include <dxgi1_6.h>
 
+#include "../../plugin_sdk/optiscaler_plugin.h"
+
 namespace MenuOverlayDx
 {
 ID3D12GraphicsCommandList* MenuCommandList();
@@ -13,4 +15,7 @@ bool Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags,
              const DXGI_PRESENT_PARAMETERS* pPresentParameters, IUnknown* pDevice, HWND hWnd, bool isUWP,
              ID3D12Resource* const* shadowBuffers = nullptr, UINT shadowBufferCount = 0);
 void ApplyThemeStyle();
+// WrongGPU edition, plugin interface 7: the overlay layer for a plugin that shows the images itself
+// (PluginApi RenderOverlayLayer). Returns an OptiOverlayLayerResult.
+int32_t RenderLayer(OptiOverlayLayerTarget& target);
 } // namespace MenuOverlayDx

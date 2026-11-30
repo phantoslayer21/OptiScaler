@@ -171,6 +171,7 @@ class ExternalFrameGenerationOwner
     }
 
     bool HasPlugin() const { return _plugin != nullptr; }
+    bool IsPlugin(const void* plugin) const { return plugin != nullptr && _plugin == plugin; }
     void NoteSwapChainCreation() { _swapChainStarted = true; }
 
   private:
@@ -307,6 +308,13 @@ class ExternalFrameGenerationState
     {
         std::lock_guard<std::mutex> lock(_mutex);
         return _owner.HasPlugin();
+    }
+
+    // Plugin interface 7: only the plugin that owns the FG output draws or reports the overlay layer.
+    bool IsOwner(const void* plugin) const
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        return _owner.IsPlugin(plugin);
     }
 
     bool AllowsNativeFg() const { return !HasOwner(); }

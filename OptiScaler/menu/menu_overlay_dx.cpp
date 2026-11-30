@@ -45,6 +45,13 @@ static ID3D12Fence* g_menuFence = nullptr;
 static HANDLE g_menuFenceEvent = nullptr;
 static UINT64 g_menuFenceValue = 0;
 static UINT64 g_allocatorFenceValues[NUM_BACK_BUFFERS] = {};
+// WrongGPU edition: the fence each allocator's value belongs to (the menu fence, or the overlay layer's fence when
+// the plugin interface 7 layer path recorded with it on the plugin's queue)
+static ID3D12Fence* g_allocatorFence[NUM_BACK_BUFFERS] = {};
+static ID3D12Fence* g_layerFence = nullptr;
+static UINT64 g_layerFenceValue = 0;
+static ID3D12DescriptorHeap* g_layerRtvHeap = nullptr;
+static bool g_layerUsed = false;
 static UINT g_allocatorRing = 0;
 
 // current command queue for dx12 swapchain
@@ -161,6 +168,12 @@ static void CleanupRenderTargetDx12(bool clearQueue)
             WaitForSingleObject(g_menuFenceEvent, 2000);
     }
 
+    if (g_layerFence != nullptr && g_menuFenceEvent != nullptr && g_layerFence->GetCompletedValue() < g_layerFenceValue)
+    {
+        if (g_layerFence->SetEventOnCompletion(g_layerFenceValue, g_menuFenceEvent) == S_OK)
+            WaitForSingleObject(g_menuFenceEvent, 2000);
+    }
+
     for (UINT i = 0; i < NUM_BACK_BUFFERS; ++i)
     {
         SAFE_RELEASE(g_mainRenderTargetResource[i]);
@@ -193,6 +206,10 @@ static void CleanupRenderTargetDx12(bool clearQueue)
         SAFE_RELEASE(g_pd3dCommandList);
 
         SAFE_RELEASE(g_menuFence);
+        SAFE_RELEASE(g_layerFence);
+        SAFE_RELEASE(g_layerRtvHeap);
+        g_layerFenceValue = 0;
+        memset(g_allocatorFence, 0, sizeof(g_allocatorFence));
 
         if (g_menuFenceEvent != nullptr)
         {
@@ -342,6 +359,152 @@ static void RenderImGui_DX11(IDXGISwapChain* pSwapChain)
     }
 }
 
+// Waits until the command list last recorded with allocator idx finished (on the queue it ran on). false: timed out.
+static bool WaitMenuAllocator(UINT idx)
+{
+    ID3D12Fence* fence = g_allocatorFence[idx] != nullptr ? g_allocatorFence[idx] : g_menuFence;
+    const UINT64 waitValue = g_allocatorFenceValues[idx];
+    if (fence == nullptr || fence->GetCompletedValue() >= waitValue)
+        return true;
+
+    DWORD waitResult = WAIT_FAILED;
+    if (g_menuFenceEvent != nullptr && fence->SetEventOnCompletion(waitValue, g_menuFenceEvent) == S_OK)
+        waitResult = WaitForSingleObject(g_menuFenceEvent, 2000);
+
+    if (waitResult != WAIT_OBJECT_0)
+    {
+        LOG_ERROR("Menu fence wait failed: {:X}", waitResult);
+        return false;
+    }
+    return true;
+}
+
+// Creates the menu's D3D12 objects (descriptor heaps, command allocators and list, fence) and the ImGui DX12 backend
+// for render targets of rtvFormat. false: nothing usable was created (cleaned up).
+static bool InitImGuiDx12(ID3D12Device* device, DXGI_FORMAT rtvFormat)
+{
+    LOG_DEBUG("ImGui::GetIO().BackendRendererUserData == nullptr");
+
+    HRESULT result;
+
+    {
+        D3D12_DESCRIPTOR_HEAP_DESC desc = {};
+        desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        desc.NumDescriptors = NUM_BACK_BUFFERS;
+        desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+        desc.NodeMask = 1;
+
+        {
+            ScopedSkipHeapCapture skipHeapCapture {};
+            result = device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&g_pd3dRtvDescHeap));
+        }
+
+        if (result != S_OK)
+        {
+            LOG_ERROR("CreateDescriptorHeap(g_pd3dRtvDescHeap): {0:X}", (unsigned long) result);
+            MenuOverlayBase::HideMenu();
+            CleanupRenderTargetDx12(true);
+            return false;
+        }
+
+        SIZE_T rtvDescriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle = g_pd3dRtvDescHeap->GetCPUDescriptorHandleForHeapStart();
+
+        for (UINT i = 0; i < NUM_BACK_BUFFERS; ++i)
+        {
+            g_mainRenderTargetDescriptor[i] = rtvHandle;
+            rtvHandle.ptr += rtvDescriptorSize;
+        }
+    }
+
+    {
+        D3D12_DESCRIPTOR_HEAP_DESC desc = {};
+        desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        desc.NumDescriptors = SRV_HEAP_SIZE;
+        desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+
+        {
+            ScopedSkipHeapCapture skipHeapCapture {};
+            result = device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&g_pd3dSrvDescHeap));
+        }
+
+        if (result != S_OK)
+        {
+            LOG_ERROR("CreateDescriptorHeap(g_pd3dSrvDescHeap): {0:X}", (unsigned long) result);
+            MenuOverlayBase::HideMenu();
+            CleanupRenderTargetDx12(true);
+            return false;
+        }
+
+        g_pd3dSrvDescHeapAlloc.Create(device, g_pd3dSrvDescHeap);
+    }
+
+    for (UINT i = 0; i < NUM_BACK_BUFFERS; ++i)
+    {
+        result =
+            device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_commandAllocators[i]));
+
+        if (result != S_OK)
+        {
+            LOG_ERROR("CreateCommandAllocator[{0}]: {1:X}", i, (unsigned long) result);
+            MenuOverlayBase::HideMenu();
+            CleanupRenderTargetDx12(true);
+            return false;
+        }
+    }
+
+    result = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_commandAllocators[0], NULL,
+                                       IID_PPV_ARGS(&g_pd3dCommandList));
+    if (result != S_OK)
+    {
+        LOG_ERROR("CreateCommandList: {0:X}", (unsigned long) result);
+        MenuOverlayBase::HideMenu();
+        CleanupRenderTargetDx12(true);
+        return false;
+    }
+
+    result = g_pd3dCommandList->Close();
+    if (result != S_OK)
+    {
+        LOG_ERROR("g_pd3dCommandList->Close: {0:X}", (unsigned long) result);
+        MenuOverlayBase::HideMenu();
+        CleanupRenderTargetDx12(false);
+        return false;
+    }
+
+    result = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_menuFence));
+    g_menuFenceEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+    if (result != S_OK || g_menuFenceEvent == nullptr)
+    {
+        LOG_ERROR("CreateFence: {0:X}, event: {1:X}", (unsigned long) result, (size_t) g_menuFenceEvent);
+        MenuOverlayBase::HideMenu();
+        CleanupRenderTargetDx12(true);
+        return false;
+    }
+
+    g_menuFence->SetName(L"MenuFence");
+    g_menuFenceValue = 0;
+    memset(g_allocatorFenceValues, 0, sizeof(g_allocatorFenceValues));
+    g_allocatorRing = 0;
+
+    ImGui_ImplDX12_InitInfo initInfo {};
+    initInfo.Device = device;
+    initInfo.CommandQueue = (ID3D12CommandQueue*) currentSCCommandQueue;
+    initInfo.NumFramesInFlight = NUM_BACK_BUFFERS;
+    initInfo.RTVFormat = rtvFormat;
+    initInfo.DSVFormat = DXGI_FORMAT_UNKNOWN;
+    initInfo.SrvDescriptorHeap = g_pd3dSrvDescHeap;
+    initInfo.SrvDescriptorAllocFn = [](ImGui_ImplDX12_InitInfo*, D3D12_CPU_DESCRIPTOR_HANDLE* out_cpu_handle,
+                                       D3D12_GPU_DESCRIPTOR_HANDLE* out_gpu_handle)
+    { return g_pd3dSrvDescHeapAlloc.Alloc(out_cpu_handle, out_gpu_handle); };
+    initInfo.SrvDescriptorFreeFn =
+        [](ImGui_ImplDX12_InitInfo*, D3D12_CPU_DESCRIPTOR_HANDLE cpu_handle, D3D12_GPU_DESCRIPTOR_HANDLE gpu_handle)
+    { return g_pd3dSrvDescHeapAlloc.Free(cpu_handle, gpu_handle); };
+
+    ImGui_ImplDX12_Init(&initInfo);
+    return true;
+}
+
 static bool RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain, ID3D12Resource* const* shadowBuffers,
                              UINT shadowBufferCount)
 {
@@ -387,134 +550,9 @@ static bool RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain, ID3D12Resource* co
     // Generate ImGui resources
     if (!io.BackendRendererUserData && currentSCCommandQueue != nullptr)
     {
-        LOG_DEBUG("ImGui::GetIO().BackendRendererUserData == nullptr");
-
-        HRESULT result;
-
-        {
-            D3D12_DESCRIPTOR_HEAP_DESC desc = {};
-            desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-            desc.NumDescriptors = NUM_BACK_BUFFERS;
-            desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
-            desc.NodeMask = 1;
-
-            {
-                ScopedSkipHeapCapture skipHeapCapture {};
-                result = device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&g_pd3dRtvDescHeap));
-            }
-
-            if (result != S_OK)
-            {
-                LOG_ERROR("CreateDescriptorHeap(g_pd3dRtvDescHeap): {0:X}", (unsigned long) result);
-                MenuOverlayBase::HideMenu();
-                CleanupRenderTargetDx12(true);
-                pSwapChain->Release();
-                return false;
-            }
-
-            SIZE_T rtvDescriptorSize = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-            D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle = g_pd3dRtvDescHeap->GetCPUDescriptorHandleForHeapStart();
-
-            for (UINT i = 0; i < NUM_BACK_BUFFERS; ++i)
-            {
-                g_mainRenderTargetDescriptor[i] = rtvHandle;
-                rtvHandle.ptr += rtvDescriptorSize;
-            }
-        }
-
-        {
-            D3D12_DESCRIPTOR_HEAP_DESC desc = {};
-            desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-            desc.NumDescriptors = SRV_HEAP_SIZE;
-            desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-
-            {
-                ScopedSkipHeapCapture skipHeapCapture {};
-                result = device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&g_pd3dSrvDescHeap));
-            }
-
-            if (result != S_OK)
-            {
-                LOG_ERROR("CreateDescriptorHeap(g_pd3dSrvDescHeap): {0:X}", (unsigned long) result);
-                MenuOverlayBase::HideMenu();
-                CleanupRenderTargetDx12(true);
-                pSwapChain->Release();
-                return false;
-            }
-
-            g_pd3dSrvDescHeapAlloc.Create(device, g_pd3dSrvDescHeap);
-        }
-
-        for (UINT i = 0; i < NUM_BACK_BUFFERS; ++i)
-        {
-            result =
-                device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_commandAllocators[i]));
-
-            if (result != S_OK)
-            {
-                LOG_ERROR("CreateCommandAllocator[{0}]: {1:X}", i, (unsigned long) result);
-                MenuOverlayBase::HideMenu();
-                CleanupRenderTargetDx12(true);
-                pSwapChain->Release();
-                return false;
-            }
-        }
-
-        result = device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_commandAllocators[0], NULL,
-                                           IID_PPV_ARGS(&g_pd3dCommandList));
-        if (result != S_OK)
-        {
-            LOG_ERROR("CreateCommandList: {0:X}", (unsigned long) result);
-            MenuOverlayBase::HideMenu();
-            CleanupRenderTargetDx12(true);
-            pSwapChain->Release();
-            return false;
-        }
-
-        result = g_pd3dCommandList->Close();
-        if (result != S_OK)
-        {
-            LOG_ERROR("g_pd3dCommandList->Close: {0:X}", (unsigned long) result);
-            MenuOverlayBase::HideMenu();
-            CleanupRenderTargetDx12(false);
-            pSwapChain->Release();
-            return false;
-        }
-
-        result = device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_menuFence));
-        g_menuFenceEvent = CreateEvent(nullptr, FALSE, FALSE, nullptr);
-        if (result != S_OK || g_menuFenceEvent == nullptr)
-        {
-            LOG_ERROR("CreateFence: {0:X}, event: {1:X}", (unsigned long) result, (size_t) g_menuFenceEvent);
-            MenuOverlayBase::HideMenu();
-            CleanupRenderTargetDx12(true);
-            pSwapChain->Release();
-            return false;
-        }
-
-        g_menuFence->SetName(L"MenuFence");
-        g_menuFenceValue = 0;
-        memset(g_allocatorFenceValues, 0, sizeof(g_allocatorFenceValues));
-        g_allocatorRing = 0;
-
         DXGI_SWAP_CHAIN_DESC scDesc;
         pSwapChain->GetDesc(&scDesc);
-
-        ImGui_ImplDX12_InitInfo initInfo {};
-        initInfo.Device = device;
-        initInfo.CommandQueue = (ID3D12CommandQueue*) currentSCCommandQueue;
-        initInfo.NumFramesInFlight = NUM_BACK_BUFFERS;
-        initInfo.RTVFormat = scDesc.BufferDesc.Format;
-        initInfo.DSVFormat = DXGI_FORMAT_UNKNOWN;
-        initInfo.SrvDescriptorHeap = g_pd3dSrvDescHeap;
-        initInfo.SrvDescriptorAllocFn = [](ImGui_ImplDX12_InitInfo*, D3D12_CPU_DESCRIPTOR_HANDLE* out_cpu_handle,
-                                           D3D12_GPU_DESCRIPTOR_HANDLE* out_gpu_handle)
-        { return g_pd3dSrvDescHeapAlloc.Alloc(out_cpu_handle, out_gpu_handle); };
-        initInfo.SrvDescriptorFreeFn =
-            [](ImGui_ImplDX12_InitInfo*, D3D12_CPU_DESCRIPTOR_HANDLE cpu_handle, D3D12_GPU_DESCRIPTOR_HANDLE gpu_handle)
-        { return g_pd3dSrvDescHeapAlloc.Free(cpu_handle, gpu_handle); };
-
-        ImGui_ImplDX12_Init(&initInfo);
+        InitImGuiDx12(device, scDesc.BufferDesc.Format);
 
         pSwapChain->Release();
         return false;
@@ -554,6 +592,14 @@ static bool RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain, ID3D12Resource* co
                 return false;
             }
 
+            // WrongGPU edition: the overlay layer path may have switched the pipeline to the layer's format
+            if (g_layerUsed)
+            {
+                DXGI_SWAP_CHAIN_DESC scd {};
+                if (pSwapChain->GetDesc(&scd) == S_OK)
+                    ImGui_ImplDX12_SelectRenderTargetFormat(scd.BufferDesc.Format);
+            }
+
             ImGui_ImplDX12_NewFrame();
 
             // Blur textures are only created once the menu is opened, menu decides if they are used
@@ -586,20 +632,10 @@ static bool RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain, ID3D12Resource* co
                 // Previous command list recorded with this allocator might still be executing.
                 // Rotating through all NUM_BACK_BUFFERS allocators keeps small swapchains (e.g. 3 buffers)
                 // from stalling on GPU work queued behind a producer fence on the present queue.
-                const UINT64 waitValue = g_allocatorFenceValues[allocatorIdx];
-                if (g_menuFence != nullptr && g_menuFence->GetCompletedValue() < waitValue)
+                if (!WaitMenuAllocator(allocatorIdx))
                 {
-                    DWORD waitResult = WAIT_FAILED;
-
-                    if (g_menuFence->SetEventOnCompletion(waitValue, g_menuFenceEvent) == S_OK)
-                        waitResult = WaitForSingleObject(g_menuFenceEvent, 2000);
-
-                    if (waitResult != WAIT_OBJECT_0)
-                    {
-                        LOG_ERROR("Menu fence wait failed: {:X}", waitResult);
-                        pSwapChain->Release();
-                        return false;
-                    }
+                    pSwapChain->Release();
+                    return false;
                 }
 
                 auto result = commandAllocator->Reset();
@@ -723,7 +759,10 @@ static bool RenderImGui_DX12(IDXGISwapChain* pSwapChainPlain, ID3D12Resource* co
                     result = ((ID3D12CommandQueue*) currentSCCommandQueue)->Signal(g_menuFence, ++g_menuFenceValue);
 
                     if (result == S_OK)
+                    {
                         g_allocatorFenceValues[allocatorIdx] = g_menuFenceValue;
+                        g_allocatorFence[allocatorIdx] = g_menuFence;
+                    }
                     else
                         LOG_ERROR("Menu fence Signal: {:X}", (unsigned long) result);
                 }
@@ -871,6 +910,202 @@ bool MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         device12->Release();
 
     return copiedShadow;
+}
+
+// WrongGPU edition, plugin interface 7 (RenderOverlayLayer): one overlay frame for a plugin that shows the images
+// itself. Runs the menu's frame (menu key and input, FPS overlay, notifications) and draws the result into the plugin's
+// texture on the menu's command list, executed on the plugin's queue. The menu blur needs the game's image, which the
+// layer does not have, so it is off here.
+int32_t MenuOverlayDx::RenderLayer(OptiOverlayLayerTarget& target)
+{
+    if (!Config::Instance()->OverlayMenu.value_or_default() || _dx11Device || State::Instance().isShuttingDown)
+        return OptiOverlayLayer_Failed;
+
+    auto* queue = static_cast<ID3D12CommandQueue*>(target.queue);
+    auto* texture = static_cast<ID3D12Resource*>(target.texture);
+    auto* pluginFence = static_cast<ID3D12Fence*>(target.fence);
+    const HWND hWnd = static_cast<HWND>(target.hwnd);
+    const auto format = static_cast<DXGI_FORMAT>(target.format);
+    if (queue == nullptr || texture == nullptr || pluginFence == nullptr || hWnd == nullptr || target.width == 0 ||
+        target.height == 0 ||
+        (format != DXGI_FORMAT_R8G8B8A8_UNORM && format != DXGI_FORMAT_B8G8R8A8_UNORM &&
+         format != DXGI_FORMAT_R16G16B16A16_FLOAT))
+    {
+        return OptiOverlayLayer_Failed;
+    }
+
+    ScopedSkipHeapCapture skipHeapCapture {};
+
+    ID3D12Device* device = nullptr;
+    if (queue->GetDevice(IID_PPV_ARGS(&device)) != S_OK || device == nullptr)
+        return OptiOverlayLayer_Failed;
+    device->Release(); // the game's device outlives the menu (as in Present)
+
+    _dx12Device = true;
+    g_layerUsed = true;
+
+    if (MenuOverlayBase::Handle() != hWnd)
+    {
+        LOG_DEBUG("Handle changed {:X} -> {:X} (overlay layer)", (size_t) MenuOverlayBase::Handle(), (size_t) hWnd);
+
+        if (MenuOverlayBase::IsInited())
+            MenuOverlayBase::Shutdown();
+
+        MenuOverlayBase::Init(hWnd, false);
+        _isInited = false;
+    }
+
+    if (!_isInited)
+    {
+        CleanupRenderTargetDx12(true);
+        g_pd3dDeviceParam = device;
+        MenuOverlayBase::Dx12Ready();
+        _isInited = true;
+    }
+
+    if (currentSCCommandQueue == nullptr)
+        currentSCCommandQueue = queue;
+
+    if (!MenuOverlayBase::IsInited() || ImGui::GetCurrentContext() == nullptr)
+        return OptiOverlayLayer_Failed;
+
+    ImGuiIO& io = ImGui::GetIO();
+    io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
+
+    if (!io.BackendRendererUserData && !InitImGuiDx12(device, format))
+        return OptiOverlayLayer_Failed;
+
+    if (g_pd3dCommandList == nullptr || g_pd3dSrvDescHeap == nullptr)
+        return OptiOverlayLayer_Failed;
+
+    if (g_layerFence == nullptr)
+    {
+        if (device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_layerFence)) != S_OK)
+        {
+            g_layerFence = nullptr;
+            return OptiOverlayLayer_Failed;
+        }
+        g_layerFence->SetName(L"MenuLayerFence");
+        g_layerFenceValue = 0;
+    }
+
+    if (g_layerRtvHeap == nullptr)
+    {
+        D3D12_DESCRIPTOR_HEAP_DESC desc = {};
+        desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+        desc.NumDescriptors = 1;
+        desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+        desc.NodeMask = 1;
+        if (device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&g_layerRtvHeap)) != S_OK)
+        {
+            g_layerRtvHeap = nullptr;
+            return OptiOverlayLayer_Failed;
+        }
+    }
+
+    if (!ImGui_ImplDX12_SelectRenderTargetFormat(format))
+        return OptiOverlayLayer_Failed;
+
+    ImGui_ImplDX12_NewFrame();
+    MenuCommon::SetBackgroundBlur(ImTextureID_Invalid);
+
+    if (!MenuOverlayBase::RenderMenu())
+        return OptiOverlayLayer_Empty;
+
+    ImGui::Render();
+    ImDrawData* drawData = ImGui::GetDrawData();
+    if (drawData == nullptr || drawData->CmdListsCount == 0 || drawData->TotalVtxCount == 0)
+        return OptiOverlayLayer_Empty;
+
+    // The part of the texture with content: the union of every draw's clip rectangle, in texture pixels
+    float minX = 1e30f, minY = 1e30f, maxX = -1e30f, maxY = -1e30f;
+    for (int n = 0; n < drawData->CmdListsCount; n++)
+    {
+        const ImDrawList* list = drawData->CmdLists[n];
+        for (const ImDrawCmd& cmd : list->CmdBuffer)
+        {
+            if (cmd.UserCallback != nullptr || cmd.ElemCount == 0)
+                continue;
+            minX = (std::min)(minX, cmd.ClipRect.x - drawData->DisplayPos.x);
+            minY = (std::min)(minY, cmd.ClipRect.y - drawData->DisplayPos.y);
+            maxX = (std::max)(maxX, cmd.ClipRect.z - drawData->DisplayPos.x);
+            maxY = (std::max)(maxY, cmd.ClipRect.w - drawData->DisplayPos.y);
+        }
+    }
+
+    const float sx = drawData->FramebufferScale.x > 0.0f ? drawData->FramebufferScale.x : 1.0f;
+    const float sy = drawData->FramebufferScale.y > 0.0f ? drawData->FramebufferScale.y : 1.0f;
+    const auto clampTo = [](float v, UINT limit)
+    { return static_cast<LONG>((std::max)(0.0f, (std::min)(v, static_cast<float>(limit)))); };
+    D3D12_RECT content = { clampTo(std::floor(minX * sx) - 1.0f, target.width),
+                           clampTo(std::floor(minY * sy) - 1.0f, target.height),
+                           clampTo(std::ceil(maxX * sx) + 1.0f, target.width),
+                           clampTo(std::ceil(maxY * sy) + 1.0f, target.height) };
+    if (content.right <= content.left || content.bottom <= content.top)
+        return OptiOverlayLayer_Empty;
+
+    const UINT allocatorIdx = g_allocatorRing;
+    if (!WaitMenuAllocator(allocatorIdx))
+        return OptiOverlayLayer_Failed;
+
+    ID3D12CommandAllocator* commandAllocator = g_commandAllocators[allocatorIdx];
+    if (commandAllocator == nullptr || commandAllocator->Reset() != S_OK ||
+        g_pd3dCommandList->Reset(commandAllocator, nullptr) != S_OK)
+    {
+        LOG_ERROR("Overlay layer: command list reset failed");
+        return OptiOverlayLayer_Failed;
+    }
+
+    D3D12_RENDER_TARGET_VIEW_DESC rtvDesc = {};
+    rtvDesc.Format = format;
+    rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+    const D3D12_CPU_DESCRIPTOR_HANDLE rtv = g_layerRtvHeap->GetCPUDescriptorHandleForHeapStart();
+    device->CreateRenderTargetView(texture, &rtvDesc, rtv);
+
+    D3D12_RESOURCE_BARRIER barrier = {};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition = { texture, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COMMON,
+                           D3D12_RESOURCE_STATE_RENDER_TARGET };
+    g_pd3dCommandList->ResourceBarrier(1, &barrier);
+
+    // Only the content rectangle is read by the plugin, so only it is cleared
+    const float transparent[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    g_pd3dCommandList->ClearRenderTargetView(rtv, transparent, 1, &content);
+    g_pd3dCommandList->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+    g_pd3dCommandList->SetDescriptorHeaps(1, &g_pd3dSrvDescHeap);
+
+    // ImGui's pipeline blends colour with SrcAlpha / InvSrcAlpha and alpha with One / InvSrcAlpha, so drawing onto a
+    // transparent target leaves premultiplied colour and the coverage in alpha
+    ImGui_ImplDX12_RenderDrawData(drawData, g_pd3dCommandList);
+
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+    g_pd3dCommandList->ResourceBarrier(1, &barrier);
+
+    if (g_pd3dCommandList->Close() != S_OK)
+    {
+        LOG_ERROR("Overlay layer: command list close failed");
+        return OptiOverlayLayer_Failed;
+    }
+
+    ID3D12CommandList* lists[] = { g_pd3dCommandList };
+    queue->ExecuteCommandLists(1, lists);
+
+    if (queue->Signal(g_layerFence, ++g_layerFenceValue) == S_OK)
+    {
+        g_allocatorFenceValues[allocatorIdx] = g_layerFenceValue;
+        g_allocatorFence[allocatorIdx] = g_layerFence;
+    }
+    g_allocatorRing = (allocatorIdx + 1) % NUM_BACK_BUFFERS;
+
+    if (queue->Signal(pluginFence, target.fenceValue) != S_OK)
+        return OptiOverlayLayer_Failed;
+
+    target.contentLeft = content.left;
+    target.contentTop = content.top;
+    target.contentRight = content.right;
+    target.contentBottom = content.bottom;
+    return OptiOverlayLayer_Drawn;
 }
 
 void MenuOverlayDx::ApplyThemeStyle() { MenuOverlayBase::ApplyThemeStyle(); }

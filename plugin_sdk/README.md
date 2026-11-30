@@ -39,6 +39,14 @@ Settings are stored in the `[Plugin.<name>]` section of `OptiScaler.ini`, where 
 - `Set*` only changes the value in memory. `SaveSettings`, or **Save INI** in the menu, writes the file.
 - `ResetValue` removes the key.
 
+## Overlay layer (version 7)
+
+A plugin that owns the FG output and shows the images itself (it never presents the swap chain OptiScaler wraps) can still show OptiScaler's menu, sidebar, FPS overlay and notifications:
+
+- Once per game frame, on the thread that presents the game's frames, call `RenderOverlayLayer` with an `OptiOverlayLayerTarget`: your D3D12 texture (`R8G8B8A8_UNORM`, `B8G8R8A8_UNORM` or `R16G16B16A16_FLOAT`, swap-chain size, render target allowed, state `COMMON`), your direct queue, your fence and the next fence value. OptiScaler runs its overlay frame (the menu key and menu input are handled there) and, when there is something to show, draws it cleared to transparent with premultiplied alpha, in the swap chain's colour encoding, and returns `OptiOverlayLayer_Drawn` with the drawn rectangle; `OptiOverlayLayer_Empty` means there is nothing to show.
+- Composite the newest completed layer onto every image you show with `out = layer.rgb + image.rgb * (1 - layer.a)`, after the image is produced and before it is presented. Never composite onto frame generation's inputs, and never wait for a layer that has not completed: use the previous one.
+- Report who shows the layer with `ReportOverlayVisibility`: `OptiOverlay_Shown` at least every 100 ms while you composite it, `OptiOverlay_Hidden` with a reason when you cannot, `OptiOverlay_HostPresent` when OptiScaler's own Present is shown again. The menu opens and blocks input only while the layer is visible.
+
 ## Sample
 
 [`sample/`](sample) contains a plugin that uses every function of the API.

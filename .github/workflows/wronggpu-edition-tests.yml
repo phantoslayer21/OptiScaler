@@ -2,7 +2,7 @@ name: WrongGPU edition tests
 on: [push, pull_request]
 jobs:
   host-event:
-    name: Version box and WrongGPU's list order
+    name: Version box, WrongGPU's list order and the overlay layer gate
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4.2.2
@@ -14,3 +14,8 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           cl /nologo /EHsc /std:c++17 /W4 /WX /I OptiScaler/misc wronggpu-edition-tests/host_event_test.cpp /Fe:host_event_test.exe
           ./host_event_test.exe
+      - name: Build and run wronggpu-edition-tests/overlay_layer_test.cpp
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cl /nologo /EHsc /std:c++17 /W4 /WX /I OptiScaler/misc wronggpu-edition-tests/overlay_layer_test.cpp /Fe:overlay_layer_test.exe
+          ./overlay_layer_test.exe
