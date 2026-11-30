@@ -88,5 +88,7 @@ This branch is OptiScaler with a few changes for the WrongGPU upscaler. It is bu
    `wronggpu-edition-tests/overlay_layer_test.cpp` tests it (menu key plus one render tick, both version pairings),
    built and run by the `WrongGPU edition tests` workflow. `ImGui_ImplDX12_SelectRenderTargetFormat` keeps an ImGui
    pipeline for a second render target format (an FP16 layer under an HDR10 swap chain).
+   `ReportFrameGenerationSeverity` (ok, warning, idle, error) colours the FG owner's sidebar row, so the colour no
+   longer depends on matching the state text; without it the version 6 rule applies.
 
 Nothing else is changed. WrongGPU itself is a separate program; it is not part of this repository.

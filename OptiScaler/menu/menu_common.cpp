@@ -10039,9 +10039,15 @@ void MenuCommon::RenderMainMenuTabs(RenderMenuContext& ctx)
         if (!ctx.pluginFrameGen.name.empty())
         {
             const auto& report = ctx.pluginFrameGen;
-            const auto color = report.generating ? StatusOk()
+            // Plugin interface 7: the plugin's severity when it sent one, else the version 6 rule
+            const auto color = report.severity == OptiFrameGenSeverity_Ok        ? StatusOk()
+                               : report.severity == OptiFrameGenSeverity_Warning ? StatusWarn()
+                               : report.severity == OptiFrameGenSeverity_Error   ? StatusError()
+                               : report.severity == OptiFrameGenSeverity_Idle
+                                   ? ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled)
+                               : report.generating           ? StatusOk()
                                : report.state == "Real only" ? StatusWarn()
-                                                            : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+                                                             : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
             ImGui::TextColored(color, "%s %s", report.name.c_str(), report.state.c_str());
             if (!ctx.pluginFrameGen.text.empty())
                 ShowTooltip(ctx.pluginFrameGen.text.c_str());

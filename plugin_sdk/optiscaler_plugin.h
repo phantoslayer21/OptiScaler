@@ -122,6 +122,16 @@ extern "C"
         int32_t contentLeft, contentTop, contentRight, contentBottom;
     } OptiOverlayLayerTarget;
 
+    // Version 7: ReportFrameGenerationSeverity values.
+    typedef enum OptiFrameGenSeverity
+    {
+        OptiFrameGenSeverity_Auto = 0,     // the host decides from `generating` and the state text (version 6)
+        OptiFrameGenSeverity_Ok = 1,       // green: generating as chosen
+        OptiFrameGenSeverity_Warning = 2,  // amber: running, but not as chosen, or something to act on
+        OptiFrameGenSeverity_Idle = 3,     // grey: off by choice, waiting, paused
+        OptiFrameGenSeverity_Error = 4,    // red: broken for this session
+    } OptiFrameGenSeverity;
+
     // Version 7: RenderOverlayLayer results.
     typedef enum OptiOverlayLayerResult
     {
@@ -298,6 +308,11 @@ extern "C"
         // HostPresent, or Shown younger than 250 ms. Hidden or stale: the menu refuses to open (an open menu
         // closes), input is never blocked, and the host logs why. Released with the FG output.
         void (*ReportOverlayVisibility)(OptiPlugin* plugin, uint32_t visibility, const char* reason);
+
+        // Version 7: how the sidebar colours the FG owner's row (OptiFrameGenSeverity), so the colour never depends on
+        // the state text. Kept until the plugin reports another one or a new report goes stale; false when the plugin
+        // does not own the FG output or the value is unknown.
+        bool (*ReportFrameGenerationSeverity)(OptiPlugin* plugin, uint32_t severity);
 
     } OptiPluginApi;
 

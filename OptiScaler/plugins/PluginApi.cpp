@@ -310,6 +310,11 @@ int32_t Api_RenderOverlayLayer(OptiPlugin* plugin, OptiOverlayLayerTarget* targe
     }
 }
 
+bool Api_ReportFrameGenerationSeverity(OptiPlugin* plugin, uint32_t severity)
+{
+    return plugin != nullptr && _frameGenState.SetSeverity(plugin, severity);
+}
+
 void Api_ReportOverlayVisibility(OptiPlugin* plugin, uint32_t visibility, const char* reason)
 {
     if (plugin == nullptr || !_frameGenState.IsOwner(plugin))
@@ -898,6 +903,7 @@ const OptiPluginApi _api = {
 
     .RenderOverlayLayer = Api_RenderOverlayLayer,
     .ReportOverlayVisibility = Api_ReportOverlayVisibility,
+    .ReportFrameGenerationSeverity = Api_ReportFrameGenerationSeverity,
 };
 
 // Runs one tab or card callback with the widget state set up, a crash in it disables that entry

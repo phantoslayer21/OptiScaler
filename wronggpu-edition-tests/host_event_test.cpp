@@ -735,9 +735,31 @@ static void TestAntiLag2ExternalFgPacing()
     }
 }
 
+// Plugin interface 7: the owner's severity colours the sidebar row; only the owner sets it, it survives the next
+// report, a stale report drops it, a release clears it.
+static void TestFrameGenerationSeverity()
+{
+    ExternalFrameGenerationState st;
+    int owner = 0, other = 0;
+    using Claim = ExternalFrameGenerationOwner::ClaimResult;
+    CHECK(!st.SetSeverity(&owner, 2));  // no owner yet
+    CHECK(st.Report(&owner, "WrongGPU", "4x DXGI", "text", "DLSS Frame Generation", 340.0f, 85.0f, true, 1000) ==
+          Claim::Accepted);
+    CHECK(st.Snapshot(1000).severity == 0);
+    CHECK(st.SetSeverity(&owner, 2) && !st.SetSeverity(&other, 4) && !st.SetSeverity(&owner, 5));
+    CHECK(st.Snapshot(1100).severity == 2);
+    CHECK(st.Report(&owner, "WrongGPU", "4x DXGI", "text", "DLSS Frame Generation", 340.0f, 85.0f, true, 1200) ==
+          Claim::Accepted);
+    CHECK(st.Snapshot(1200).severity == 2);   // kept across reports
+    CHECK(st.Snapshot(2000).severity == 0);   // stale: the host colours it
+    CHECK(st.Report(&owner, nullptr, nullptr, nullptr, nullptr, 0.0f, 0.0f, false, 2100) == Claim::Accepted);
+    CHECK(st.Snapshot(2100).severity == 0 && !st.SetSeverity(&owner, 1));  // released
+}
+
 int main()
 {
     TestExternalFrameGeneration();
+    TestFrameGenerationSeverity();
     TestAntiLag2ExternalFgPacing();
     // 1: this model runs from now on: recreate, also when the entry was already selected
     auto a = OnVersionSelected(2, 2, 1);

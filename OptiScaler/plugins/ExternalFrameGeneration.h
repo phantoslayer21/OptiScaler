@@ -45,6 +45,9 @@ struct ExternalFrameGenerationReport
     float displayedFps = 0.0f;
     float baseFps = 0.0f;
     bool generating = false;
+    // Plugin interface 7 (ReportFrameGenerationSeverity): how the sidebar colours the row. 0 = the host decides from
+    // `generating` and the state text as in version 6; 1 ok, 2 warning, 3 idle, 4 error.
+    uint32_t severity = 0;
 };
 
 // Quantizes the measured output/base ratio to 0.05 steps with hysteresis so finite-window FPS jitter
@@ -271,6 +274,7 @@ class ExternalFrameGenerationState
         if (!IsExternalFrameGenerationFresh(_reportedAt, now))
             _ratioFilter.Reset();
         _ratioFilter.Update(report.generating, report.displayedFps, report.baseFps);
+        report.severity = _report.severity;  // kept until the plugin reports another one
         _report = std::move(report);
         _reportedAt = now;
         return ClaimResult::Accepted;
@@ -300,6 +304,7 @@ class ExternalFrameGenerationState
                 report.state = "Waiting";
                 report.text.clear();
             }
+            report.severity = 0;  // a stale report is coloured by the host
         }
         return report;
     }
@@ -308,6 +313,16 @@ class ExternalFrameGenerationState
     {
         std::lock_guard<std::mutex> lock(_mutex);
         return _owner.HasPlugin();
+    }
+
+    // Plugin interface 7: the severity of the owner's report (see ExternalFrameGenerationReport::severity).
+    bool SetSeverity(const void* plugin, uint32_t severity)
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        if (!_owner.IsPlugin(plugin) || severity > 4)
+            return false;
+        _report.severity = severity;
+        return true;
     }
 
     // Plugin interface 7: only the plugin that owns the FG output draws or reports the overlay layer.
