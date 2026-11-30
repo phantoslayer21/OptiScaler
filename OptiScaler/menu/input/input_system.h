@@ -213,6 +213,8 @@ DebugState GetDebugState();
 bool IsKeyDown(int vk);
 bool IsKeyPressed(int vk);
 bool IsKeyReleased(int vk);
+// WrongGPU edition: was the key released since the last call took it, even after this frame's check (a shortcut)
+bool ConsumeKeyRelease(int vk);
 int GetLastPressedKey();
 
 bool IsMouseDown(int button);

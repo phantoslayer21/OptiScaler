@@ -1374,6 +1374,9 @@ void EndFrame(bool menuVisible)
     ApplyMenuVisibilityChangeLocked(menuVisible);
     LogInputHealthSnapshotLocked("EndFrame");
     ClearTransientState();
+
+    // WrongGPU edition: key releases are not cleared here, the shortcut check takes them (misc/WrongGpuKeyLatch.h)
+    _state.InputFrame++;
 }
 
 void SetMenuVisible(bool visible)
@@ -1417,6 +1420,21 @@ bool IsKeyReleased(int vk)
         return false;
 
     return _state.Keys[vk].Released;
+}
+
+bool ConsumeKeyRelease(int vk)
+{
+    std::unique_lock lock(_state.Mutex);
+
+    uint64_t lateFrames = 0;
+    if (!_state.ReleaseLatch.Consume(vk, _state.InputFrame, &lateFrames))
+        return false;
+
+    if (lateFrames > 0)
+        LOG_DEBUG("key {:#x} released after the shortcut check of its input frame, taken {} frame(s) later", vk,
+                  lateFrames);
+
+    return true;
 }
 
 int GetLastPressedKey()
@@ -1682,6 +1700,8 @@ void ResetMenuInputTransientState()
         key.Pressed = false;
         key.Released = false;
     }
+
+    _state.ReleaseLatch.Clear();
 
     for (auto& button : _state.MouseButtons)
     {

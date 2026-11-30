@@ -1,6 +1,7 @@
 #pragma once
 
 #include "input_system.h"
+#include "misc/WrongGpuKeyLatch.h"
 
 #include <Windows.h>
 
@@ -365,6 +366,10 @@ struct InputState
     bool CursorClipReleasedForMenu = false;
 
     std::wstring TextInput;
+
+    // WrongGPU edition: key releases kept until the shortcut check takes them (misc/WrongGpuKeyLatch.h)
+    WrongGpuInput::ReleaseLatch ReleaseLatch;
+    std::uint64_t InputFrame = 0;
 
     std::recursive_mutex Mutex;
 };

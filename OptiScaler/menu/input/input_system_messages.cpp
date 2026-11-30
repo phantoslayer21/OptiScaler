@@ -16,7 +16,10 @@ void SetKeyUpStateOnly(int vk, DWORD messageTime)
     ButtonState& key = _state.Keys[vk];
 
     if (key.Down)
+    {
         key.Released = true;
+        _state.ReleaseLatch.NoteRelease(vk, _state.InputFrame);
+    }
 
     key.Down = false;
     key.LastMessageTime = messageTime;
@@ -241,7 +244,10 @@ bool SetKeyUp(int vk, DWORD messageTime)
     const bool wasBlockedDown = key.BlockedDown;
 
     if (key.Down)
+    {
         key.Released = true;
+        _state.ReleaseLatch.NoteRelease(vk, _state.InputFrame);
+    }
 
     key.Down = false;
     key.BlockedDown = false;

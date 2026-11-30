@@ -777,15 +777,35 @@ void MenuCommon::UpdateManualInput(HWND targetHwnd)
 
     const auto config = Config::Instance();
 
+    // WrongGPU edition: a release is taken even when it came after the previous frame's check (it is kept until taken).
+    // Taken once per key and frame, so two shortcuts on one key both still see it.
+    int takenVk[4] = {};
+    bool takenReleased[4] = {};
+    int takenCount = 0;
+    auto TakeRelease = [&](int vk)
+    {
+        for (int i = 0; i < takenCount; i++)
+        {
+            if (takenVk[i] == vk)
+                return takenReleased[i];
+        }
+
+        const bool released = OptiInput::ConsumeKeyRelease(vk);
+        if (takenCount < 4)
+        {
+            takenVk[takenCount] = vk;
+            takenReleased[takenCount] = released;
+            takenCount++;
+        }
+        return released;
+    };
+
     auto CheckShortcut = [&](int vk, bool& inputFlag, const char* logMessage)
     {
-        if (inputFlag)
-            return;
-
         if (vk <= 0 || vk >= 256)
             return;
 
-        if (OptiInput::IsKeyReleased(vk))
+        if (TakeRelease(vk) && !inputFlag)
         {
             lastKey = vk;
             // receivingWmInputs = false;
@@ -805,9 +825,18 @@ void MenuCommon::UpdateManualInput(HWND targetHwnd)
         CheckShortcut(config->FpsCycleShortcutKey.value_or_default(), inputFpsCycle,
                       "Menu key pressed, will be switching FPS mode");
     }
-    else if (capturingKey)
+    else
     {
-        lastInputTick = currentTick;
+        if (capturingKey)
+            lastInputTick = currentTick;
+
+        // Releases while shortcuts are off (binding a key, debounce) are dropped, not kept for later
+        for (const int vk : { config->ShortcutKey.value_or_default(), config->FpsShortcutKey.value_or_default(),
+                              config->FGShortcutKey.value_or_default(), config->FpsCycleShortcutKey.value_or_default() })
+        {
+            if (vk > 0 && vk < 256)
+                TakeRelease(vk);
+        }
     }
 
     lastKey = OptiInput::GetLastPressedKey();

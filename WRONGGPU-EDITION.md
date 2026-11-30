@@ -90,5 +90,10 @@ This branch is OptiScaler with a few changes for the WrongGPU upscaler. It is bu
    pipeline for a second render target format (an FP16 layer under an HDR10 swap chain).
    `ReportFrameGenerationSeverity` (ok, warning, idle, error) colours the FG owner's sidebar row, so the colour no
    longer depends on matching the state text; without it the version 6 rule applies.
+   Shortcut keys (menu, FPS, FG): a key release is kept until the shortcut check takes it
+   (`OptiScaler/misc/WrongGpuKeyLatch.h`, `OptiInput::ConsumeKeyRelease`). Before, a release lived for one input frame,
+   and one that the game's thread delivered after that frame's check was cleared unseen; on the layer path the menu
+   key never opened the menu. Releases while shortcuts are off (binding a key, its debounce) are dropped.
+   `wronggpu-edition-tests/menu_key_latch_test.cpp` tests it.
 
 Nothing else is changed. WrongGPU itself is a separate program; it is not part of this repository.
