@@ -1,6 +1,7 @@
 #pragma once
 
 #include "SysUtils.h"
+#include "ExternalFrameGeneration.h"
 
 #include "../../plugin_sdk/optiscaler_plugin.h"
 
@@ -29,6 +30,16 @@ class PluginApi
 
     // The upscaler a plugin reported in the last half second (ReportUpscaler), false when there is none
     static bool ReportedUpscaler(std::string* name, float* gpuTimeMs);
+
+    using FrameGenerationReport = ExternalFrameGenerationReport;
+
+    static FrameGenerationReport ReportedFrameGeneration();
+    static ExternalFrameGenerationActivity ExternalFrameGeneration();
+    static bool HasExternalFrameGeneration();
+    static void NoteSwapChainCreation();
+    // Native FG keeps its reservation for the process because its swapchain can be recreated.
+    static bool ReserveNativeFrameGeneration();
+    static void DrawFrameGenSections(float menuScale, ImVec4 (*colorMap)(const ImVec4&));
 
     // Called by StreamlineHooks: installs the plugins' Streamline routes on the interposer it just hooked (2.x),
     // and removes them before it unhooks the interposer

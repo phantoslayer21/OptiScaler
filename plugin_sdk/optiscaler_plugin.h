@@ -42,7 +42,7 @@ extern "C"
 {
 #endif
 
-#define OPTI_PLUGIN_API_VERSION 5
+#define OPTI_PLUGIN_API_VERSION 6
 
     // Handle of the calling plugin, given to OptiPluginInit
     typedef struct OptiPlugin OptiPlugin;
@@ -223,6 +223,22 @@ extern "C"
         void (*BeginExternalCommandListWork)(OptiPlugin* plugin, void* commandList);
         void (*EndExternalCommandListWork)(OptiPlugin* plugin, void* commandList);
 
+        // Version 6 -------------------------------------------------------------------------------------------
+
+        // Claims the host's FG output for this plugin. Repeat to update the status and output/base display rates
+        // (frames/second, 0 if unknown). Passing a null or empty name releases the plugin's claim and clears its
+        // report. Strings are copied; state is the short sidebar label, text is the detailed status, input is the
+        // game's FG interface name (may be null). Returns false if the output is owned by another plugin, native FG
+        // already reserved it, or swap-chain creation already began. A plugin must obtain the claim before installing
+        // FG hooks. Ownership lasts until the plugin releases it or the process exits (the host also releases it if
+        // OptiPluginInit fails or returns false). Active status and rates expire if updates stop. Call from any thread.
+        bool (*ReportFrameGeneration)(OptiPlugin* plugin, const char* name, const char* state, const char* text,
+                                      const char* input, float displayedFps, float baseFps, bool generating);
+
+        // Draws with the usual plugin widgets below the input/output rows of the Frame Gen tab, whether or not the
+        // plugin owns the FG output. One callback per plugin. The callback draws its content inside the host card.
+        bool (*RegisterFrameGenSection)(OptiPlugin* plugin, OptiDrawTabFn draw, void* userData);
+
     } OptiPluginApi;
 
 // True when the running OptiScaler has the given field of OptiPluginApi
@@ -233,6 +249,11 @@ extern "C"
     typedef bool (*PFN_OptiPluginInit)(const OptiPluginApi* api, OptiPlugin* plugin);
 
 #define OPTI_PLUGIN_INIT_NAME "OptiPluginInit"
+
+    // Optional v6 export. The host calls this before InitializeASI so a plugin can defer hook installation until
+    // OptiPluginInit provides the API and it can claim exclusive ownership. Do not install hooks in this callback.
+    typedef void (*PFN_OptiPluginPrepareASI)(void);
+#define OPTI_PLUGIN_PREPARE_ASI_NAME "OptiPluginPrepareASI"
 
 #ifdef __cplusplus
 }

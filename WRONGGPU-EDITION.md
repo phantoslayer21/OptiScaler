@@ -43,4 +43,31 @@ This branch is OptiScaler with a few changes for the WrongGPU upscaler. It is bu
    checks the copy); a list in another order is logged. `wronggpu-edition-tests/host_event_test.cpp` tests both,
    built and run by the `WrongGPU edition tests` workflow.
 
+7. **Plugin interface, version 6.** A plugin can claim Frame Generation output with
+   `ReportFrameGeneration`. Its input and output appear in the Frame Gen tab, its state appears in the sidebar,
+   and the FPS overlay shows its output and base rates when available. Active status and rates expire when updates
+   stop. Configured native FG reserves the host first. A plugin can export `OptiPluginPrepareASI` to defer hook
+   installation until `OptiPluginInit` can claim the output before swap-chain creation. A plugin can release
+   its claim. The host also releases it if plugin initialization fails or declines. While a fresh report shows
+   generated output, the external owner paces output and three OptiScaler pacing paths are paused: FSR Anti-Lag 2.0
+   sleep pacing, FSR Anti-Lag 2.0's FPS cap, and OptiScaler's fallback Present limiter (including under Anti-Lag 2).
+   All three resume automatically when generation stops or when the latest report is older than 500 ms. For an
+   active FPS cap while external FG generates under Anti-Lag 2, use the in-game cap, a driver limiter / Radeon Chill,
+   or a low-latency / limiter output mode other than Anti-Lag 2 (other active low-latency limiters apply the
+   configured cap to output FPS using a stabilized output-to-base ratio).
+   While an external owner holds the claim, OptiScaler keeps its own FG enablement off and skips synthetic
+   game-FG present markers and native upscaler GPU timing reads on the external presenter queue (re-enabled if
+   the claim is released). Upscalers can still report their own GPU timings.
+   `RegisterFrameGenSection` adds controls below the Frame Gen tab's input and output rows with the existing
+   plugin widgets.
+
+8. **D3D12 tearing overlay composition and presenter latency fixes.** When an external FG plugin owns a D3D12
+   tearing flip swap chain, `WrappedIDXGISwapChain4` provides shadow composition buffers so `MenuOverlayDx`
+   composites menu blur and ImGui onto the shadow image and atomically copies the finished image into the real
+   back buffer in the same command list before `Present`, keeping the live back buffer from ever holding an
+   un-overlaid frame. `MenuOverlayDx` rotates across all 16 command allocators and blur SRV slots rather than
+   stalling on 3-buffer wraparound behind pending producer fences, `ImGui_ImplDX12` records font/texture uploads
+   inline on the menu command list without blocking the present queue, optional input-module probing is
+   throttled, and the Low Latency active input/output rows wrap cleanly inside the Latency tab.
+
 Nothing else is changed. WrongGPU itself is a separate program; it is not part of this repository.

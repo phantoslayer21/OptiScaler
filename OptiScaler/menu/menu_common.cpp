@@ -818,7 +818,7 @@ void MenuCommon::ShowTooltip(const char* tip)
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
     {
         ImGui::BeginTooltip();
-        ImGui::Text(tip);
+        ImGui::TextUnformatted(tip);
         ImGui::EndTooltip();
     }
 }
@@ -2211,6 +2211,7 @@ struct MenuCommon::RenderMenuContext
     double frameRate = 0.0;
     // Current Vulkan FG output rate, kept separate from the long-term history.
     double fgOutputFrameTimeMs = 0.0;
+    PluginApi::FrameGenerationReport pluginFrameGen;
     float menuResScale = 1.0f;
     float fpsScale = 1.0f;
     float averageFrameTime = 0.0f;
@@ -2260,6 +2261,8 @@ void MenuCommon::UpdateRenderTiming(RenderMenuContext& ctx)
         frameTime = lastFrameTime;
         frameRate = 1000.0 / frameTime;
     }
+
+    ctx.pluginFrameGen = PluginApi::ReportedFrameGeneration();
 
     ctx.fgOutputFrameTimeMs = fgOutputPresentRate.FrameTime(now);
     if (ctx.fgOutputFrameTimeMs > 0.0)
@@ -2903,6 +2906,9 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
                 fgText = formatFg("DLSSG", fg->GetMaxInterpolationCount());
             }
 
+            if (!ctx.pluginFrameGen.name.empty())
+                fgText = ctx.pluginFrameGen.name + " " + ctx.pluginFrameGen.state;
+
             const auto overlayType = config->FpsOverlayType.value_or_default();
             const bool hasFeature = currentFeature && !currentFeature->IsFrozen();
 
@@ -3008,11 +3014,20 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
                 shownAt = now;
             }
 
-            // With frame generation also the base frame rate
-            const std::string fpsValue =
-                interpolatedFrameCount
-                    ? StrFmt("%.1f/%.1f", shown.frameRate, shown.frameRate / (double) (interpolatedFrameCount + 1))
-                    : StrFmt("%.1f", shown.frameRate);
+            // External FG supplies rates for the same sample window, including skipped images.
+            std::string fpsValue;
+            if (ctx.pluginFrameGen.displayedFps > 0.0f)
+            {
+                fpsValue = ctx.pluginFrameGen.baseFps > 0.0f
+                               ? StrFmt("%.1f/%.1f", ctx.pluginFrameGen.displayedFps, ctx.pluginFrameGen.baseFps)
+                               : StrFmt("%.1f", ctx.pluginFrameGen.displayedFps);
+            }
+            else
+            {
+                fpsValue = interpolatedFrameCount
+                               ? StrFmt("%.1f/%.1f", shown.frameRate, shown.frameRate / (interpolatedFrameCount + 1.0))
+                               : StrFmt("%.1f", shown.frameRate);
+            }
 
             const auto overlayRows = OverlayRows(overlayType);
             std::array<bool, OverlayRow_COUNT> rowShown {};
@@ -4477,6 +4492,24 @@ void MenuCommon::RenderFrameGenerationSelection(RenderMenuContext& ctx)
     auto& menuResScale = ctx.menuResScale;
     auto& primaryGpu = *ctx.primaryGpu;
 
+    const auto& external = ctx.pluginFrameGen;
+    if (!external.name.empty())
+    {
+        SectionTitle("Frame Generation");
+        ImGui::Text("FG Input: %s", external.input.empty() ? "External" : external.input.c_str());
+        ImGui::Text("FG Output: %s", external.name.c_str());
+        if (!external.text.empty())
+            ShowTooltip(external.text.c_str());
+        if (InputCommon::is_antilag2_pacing_suspended())
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, StatusWarn());
+            ImGui::TextWrapped("FSR Anti-Lag 2.0 pacing is paused while %s is generating.", external.name.c_str());
+            ImGui::PopStyleColor();
+        }
+        ImGui::TextDisabled("Restart the game to change the FG provider.");
+        return;
+    }
+
     /// FG INPUTS
 
     static std::vector<MenuOption<FGInput>> inputOptions;
@@ -5149,6 +5182,9 @@ void MenuCommon::RenderFGModeSlider(RenderMenuContext& ctx, const char* label, i
 
 void MenuCommon::RenderFrameGenerationRuntimeSettings(RenderMenuContext& ctx)
 {
+    if (!ctx.pluginFrameGen.name.empty())
+        return;
+
     auto& state = ctx.state;
     auto config = ctx.config;
     auto& currentFeature = ctx.currentFeature;
@@ -6808,11 +6844,16 @@ void MenuCommon::RenderFramerateSettings(RenderMenuContext& ctx)
 
         static std::string currentMethod {};
         const LowLatencyMode activeOutput = InputCommon::active_output();
+        const bool al2PausedForExternalFg = InputCommon::is_antilag2_pacing_suspended();
 
         // The Reflex output limits through the driver's Reflex
         if (state.reflexLimitsFps)
         {
             currentMethod = "Reflex";
+        }
+        else if (al2PausedForExternalFg)
+        {
+            currentMethod = "FSR Anti-Lag 2.0 (Paused)";
         }
         else if (InputCommon::can_limit_fps())
         {
@@ -6858,6 +6899,18 @@ void MenuCommon::RenderFramerateSettings(RenderMenuContext& ctx)
 
         float fpsSliderMax = (float) std::max(200, refreshRate);
         ImGui::SliderFloat("FPS Limit", &_limitFps, 0, fpsSliderMax, "%.0f");
+
+        if (al2PausedForExternalFg)
+        {
+            const char* fgName =
+                ctx.pluginFrameGen.name.empty() ? "External frame generation" : ctx.pluginFrameGen.name.c_str();
+            ImGui::PushStyleColor(ImGuiCol_Text, StatusWarn());
+            ImGui::TextWrapped("%s is generating. FSR Anti-Lag 2.0 pacing and FPS limiting are paused.", fgName);
+            ImGui::PopStyleColor();
+        }
+        else if (ctx.pluginFrameGen.generating && !state.reflexLimitsFps && !InputCommon::can_limit_fps())
+            ImGui::TextDisabled("%s is pacing the output. OptiScaler's fallback FPS limit is paused.",
+                                ctx.pluginFrameGen.name.c_str());
 
         if (ImGui::Button("Apply Limit"))
         {
@@ -6948,6 +7001,9 @@ void MenuCommon::RenderLowLatencySettings(RenderMenuContext& ctx)
 
     LowLatencyInput activeInput {};
     LowLatencyMode activeOutput {};
+    const auto al2PacingState = InputCommon::antilag2_pacing_state();
+    const bool al2PausedForExternalFg = al2PacingState != AntiLag2PacingState::Active;
+    const auto al2Counters = InputCommon::antilag2_pacing_counters();
 
     if (ImGui::BeginTable("lowLatencyActive", 2, ImGuiTableFlags_SizingStretchSame))
     {
@@ -6955,11 +7011,22 @@ void MenuCommon::RenderLowLatencySettings(RenderMenuContext& ctx)
 
         ImGui::TableNextColumn();
 
-        ImGui::Text("Active input: %s", GetMenuOptionLabel(lowLatencyInput, activeInput).c_str());
+        ImGui::TextWrapped("Active input: %s", GetMenuOptionLabel(lowLatencyInput, activeInput).c_str());
 
         ImGui::TableNextColumn();
 
-        ImGui::Text("Active output: %s", GetMenuOptionLabel(lowLatencyOutput, activeOutput).c_str());
+        if (al2PausedForExternalFg)
+        {
+            ImGui::TextWrapped("Active output: %s (Paused: %llu/%llu%s)",
+                               GetMenuOptionLabel(lowLatencyOutput, activeOutput).c_str(),
+                               static_cast<unsigned long long>(al2Counters.suspensions),
+                               static_cast<unsigned long long>(al2Counters.resumes),
+                               al2Counters.driverFailures > 0 ? ", err" : "");
+        }
+        else
+        {
+            ImGui::TextWrapped("Active output: %s", GetMenuOptionLabel(lowLatencyOutput, activeOutput).c_str());
+        }
 
         ImGui::EndTable();
     }
@@ -7087,6 +7154,27 @@ void MenuCommon::RenderLowLatencySettings(RenderMenuContext& ctx)
             config->LowLatencyOutput = selectedOutput;
 
         ImGui::EndTable();
+    }
+
+    if (al2PausedForExternalFg)
+    {
+        const auto notice = FormatAntiLag2PausedNotice(al2PacingState, ctx.pluginFrameGen.generating,
+                                                       ctx.pluginFrameGen.name.c_str(), al2Counters);
+        if (!notice.empty())
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, StatusWarn());
+            ImGui::TextWrapped("%s", notice.c_str());
+            ImGui::PopStyleColor();
+        }
+    }
+    else if (activeOutput == LowLatencyMode::AntiLag2 && al2Counters.driverFailures > 0)
+    {
+        ImGui::PushStyleColor(ImGuiCol_Text, StatusWarn());
+        ImGui::TextWrapped("FSR Anti-Lag 2.0 driver update failures: %llu (suspensions: %llu, resumes: %llu).",
+                           static_cast<unsigned long long>(al2Counters.driverFailures),
+                           static_cast<unsigned long long>(al2Counters.suspensions),
+                           static_cast<unsigned long long>(al2Counters.resumes));
+        ImGui::PopStyleColor();
     }
 
     if (InputCommon::xefg_output_change_pending())
@@ -9415,13 +9503,17 @@ void MenuCommon::RenderStatusInfo(RenderMenuContext& ctx)
             }
 
             auto fgInput = state.activeFgInput;
-            if (fgInput != FGInput::NoFG)
+            if (!ctx.pluginFrameGen.name.empty())
+                pair("FG Input", ctx.pluginFrameGen.input.empty() ? "External" : ctx.pluginFrameGen.input);
+            else if (fgInput != FGInput::NoFG)
                 pair("FG Input", EnumToCode(fgInput));
             else
                 pair("FG Input", "Off", true);
 
             auto fgOutput = state.activeFgOutput;
-            if (fgOutput != FGOutput::NoFG)
+            if (!ctx.pluginFrameGen.name.empty())
+                pair("FG Output", ctx.pluginFrameGen.name);
+            else if (fgOutput != FGOutput::NoFG)
                 pair("FG Output", EnumToCode(fgOutput));
             else
                 pair("FG Output", "Off", true);
@@ -9555,7 +9647,12 @@ const MenuCommon::MenuBox* MenuCommon::GetMenuBoxes(size_t& count)
         { "magnifier", "Upscaling", "Magnifier",
           [](RenderMenuContext& c) { if (IsUpscalerActive(c.currentFeature)) RenderCard(c, RenderMagnifierSettings); } },
 
-        { "fg_selection", "Frame Gen", "Frame Generation", [](RenderMenuContext& c) { RenderCard(c, RenderFrameGenerationSelection); } },
+        { "fg_selection", "Frame Gen", "Frame Generation", [](RenderMenuContext& c) {
+            RenderCard(c, [](RenderMenuContext& card) {
+                RenderFrameGenerationSelection(card);
+                PluginApi::DrawFrameGenSections(card.menuResScale, toneMapColor);
+            });
+        } },
         { "fg_fsrfg", "Frame Gen", "FSR FG Settings", nullptr, RenderFrameGenerationRuntimeSettings },
         { "fg_xefg", "Frame Gen", "XeFG Settings", nullptr, RenderFrameGenerationRuntimeSettings },
         { "fg_dlssg", "Frame Gen", "DLSSG Settings", nullptr, RenderFrameGenerationRuntimeSettings },
@@ -9939,7 +10036,17 @@ void MenuCommon::RenderMainMenuTabs(RenderMenuContext& ctx)
         // Nvngx replacements don't use currentFG, have to use the DLSSG state detected from the game
         const FGNvngxReplacement activeNvngxFg = state.activeFgNvngx;
 
-        if (activeNvngxFg != FGNvngxReplacement::None)
+        if (!ctx.pluginFrameGen.name.empty())
+        {
+            const auto& report = ctx.pluginFrameGen;
+            const auto color = report.generating ? StatusOk()
+                               : report.state == "Real only" ? StatusWarn()
+                                                            : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
+            ImGui::TextColored(color, "%s %s", report.name.c_str(), report.state.c_str());
+            if (!ctx.pluginFrameGen.text.empty())
+                ShowTooltip(ctx.pluginFrameGen.text.c_str());
+        }
+        else if (activeNvngxFg != FGNvngxReplacement::None)
         {
             const char* nvngxName = activeNvngxFg == FGNvngxReplacement::Nukems   ? "Nukems"
                                     : activeNvngxFg == FGNvngxReplacement::Arturs ? "Enabler"
