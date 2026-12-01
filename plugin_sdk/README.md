@@ -47,6 +47,15 @@ A plugin that owns the FG output and shows the images itself (it never presents 
 - Composite the newest completed layer onto every image you show with `out = layer.rgb + image.rgb * (1 - layer.a)`, after the image is produced and before it is presented. Never composite onto frame generation's inputs, and never wait for a layer that has not completed: use the previous one.
 - Report who shows the layer with `ReportOverlayVisibility`: `OptiOverlay_Shown` at least every 100 ms while you composite it, `OptiOverlay_Hidden` with a reason when you cannot, `OptiOverlay_HostPresent` when OptiScaler's own Present is shown again. The menu opens and blocks input only while the layer is visible.
 
+## WrongGPU page (version 8)
+
+A page of its own, first in the sidebar, for a plugin set that runs the game's upscaling and frame generation:
+
+- `RegisterHomeCard(plugin, OptiHome_Upscaling or OptiHome_FrameGeneration, order, draw, drawAdvanced, userData)` puts your content into that card (lowest `order` first when several plugins share it) and, with `drawAdvanced`, into the card's Advanced drawer. Draw only what the player needs; keep everything else in Advanced.
+- `ReportHomeStatus(plugin, slot, word, value, severity)` from your draw callback (or any thread) fills the status bar and the card's chip: `word` is the short state ("Working", "Stopped"), `value` the short fact ("Model M Fast", "4x"), `severity` an `OptiFrameGenSeverity`. Report `OptiHome_Saving` after each save: Ok, or Error with why, which the footer shows instead of "Saved for this game".
+- Widgets made for the cards: `Segmented` (a row of buttons; give each item an `OptiSegmentState` to mark the item in use, a switch in progress, a choice that can't run, or one that isn't available), `Toggle`, `PrimaryButton` (a card's one action), `Badge`, `Heading` (large text with a note on its baseline), `ProgressIndeterminate`, `LockedValue` (a value set elsewhere, with a note saying where) and `Step` (numbered fix steps).
+- `UpscalerEntry` / `SelectUpscalerEntry` reach the custom upscaler's version box by entry name, inside a draw callback.
+
 ## Sample
 
 [`sample/`](sample) contains a plugin that uses every function of the API.

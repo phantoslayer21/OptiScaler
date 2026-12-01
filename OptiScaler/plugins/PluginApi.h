@@ -46,6 +46,18 @@ class PluginApi
     static bool ReserveNativeFrameGeneration();
     static void DrawFrameGenSections(float menuScale, ImVec4 (*colorMap)(const ImVec4&));
 
+    // Plugin interface 8: the WrongGPU page (RegisterHomeCard / ReportHomeStatus). HasHomePage: a plugin registered a
+    // card. DrawHomePage: the status bar and the two cards. DrawHomeStateDot: the page's worst state as a dot (the
+    // sidebar). HomeSaveStateWidth / DrawHomeSaveState: "Saved for this game" (or "Not saved: ...") for the footer.
+    static bool HasHomePage();
+    static void DrawHomePage(float menuScale, ImVec4 (*colorMap)(const ImVec4&));
+    static void DrawHomeStateDot(ImVec2 center, float menuScale, ImVec4 (*colorMap)(const ImVec4&));
+    static float HomeSaveStateWidth(float menuScale);
+    static void DrawHomeSaveState(float menuScale, ImVec4 (*colorMap)(const ImVec4&));
+    // The sidebar's SR / FG value shortened to fit its line ("SR  M Fast", "FG  4x Precise"); a shortened row shows
+    // the full text on hover, then `tooltip`
+    static void DrawSidebarRow(const ImVec4& color, const std::string& full, bool upscalerRow, const char* tooltip);
+
     // Called by StreamlineHooks: installs the plugins' Streamline routes on the interposer it just hooked (2.x),
     // and removes them before it unhooks the interposer
     static void OnInterposerHooked(HMODULE module, uint32_t major, uint32_t minor, uint32_t patch);

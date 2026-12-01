@@ -96,4 +96,22 @@ This branch is OptiScaler with a few changes for the WrongGPU upscaler. It is bu
    key never opened the menu. Releases while shortcuts are off (binding a key, its debounce) are dropped.
    `wronggpu-edition-tests/menu_key_latch_test.cpp` tests it.
 
+10. **Plugin interface, version 8: the WrongGPU page.** While a plugin registered a home card (`RegisterHomeCard`),
+    the menu opens on a "WrongGPU" page, the first entry of the sidebar (OptiScaler's own tabs follow, unchanged): a
+    status bar on top (a state pill, then Upscaling, Ray Reconstruction and Frame generation, from the plugins'
+    `ReportHomeStatus`; a report older than 2 s no longer shows), then two cards, Upscaling and Frame generation, each with
+    the plugins' content (in their `order`) and an Advanced drawer. While Ray Reconstruction reports OK, the Upscaling
+    card's chip and status bar entry say Ray Reconstruction upscales. The page's footer says "Saved for this game" (or
+    "Not saved: ...", from the plugins' `OptiHome_Saving` reports) instead of the Save Settings button; OptiScaler's own
+    tabs keep the button. The sidebar entry carries the page's worst state as a dot, and the FG row of the sidebar shows
+    only the state when the name and the state don't fit. New widgets for the cards: `Segmented` (with RUNNING, LOADING,
+    YOUR PICK and NOT SET UP item states), `Toggle`, `PrimaryButton`, `Badge`, `Heading`, `ProgressIndeterminate`,
+    `LockedValue`, `Step`. `UpscalerEntry` / `SelectUpscalerEntry` reach the version box of the custom upscaler by entry
+    name: a pick there is the version box's own pick (the upscaler's dll is told first, item 6), and a display-only
+    selection moves the stored entry to the model that runs, so the box never names another model than the one in use.
+    The menu is 780 wide (was 680) so the two cards fit side by side; below 560 x menu scale they stack. The page is
+    `OptiScaler/menu/WrongGpuPage.cpp` (ImGui only), its logic `OptiScaler/misc/WrongGpuHomePage.h`, tested by
+    `wronggpu-edition-tests/home_page_test.cpp`. Fields were only appended to the table (version 7's 41 fields keep
+    their offsets).
+
 Nothing else is changed. WrongGPU itself is a separate program; it is not part of this repository.

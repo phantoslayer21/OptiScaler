@@ -11,6 +11,7 @@
 #include <proxies/XeFG_Proxy.h>
 #include <proxies/FfxApi_Proxy.h>
 #include <misc/WrongGpuHostEvent.h>
+#include <misc/WrongGpuHomePage.h>
 #include <upscalers/ffx/FFXFeature.h>
 #include <fsr4/FSR4Models.h>
 #include <fsr4/FSR4Presets.h>
@@ -1124,6 +1125,117 @@ static int32_t NotifyHostSelected(HMODULE module, uint64_t versionId)
         LOG_INFO("WrongGPU: the player selected version {:X}, result {}", versionId, result);
 
     return result;
+}
+
+// WrongGPU edition: the player's pick of entry n of a version box (in the box itself, or through a plugin's home card,
+// plugin interface 8): the upscaler's dll is told first (NotifyHostSelected), then OnVersionSelected decides
+// (misc/WrongGpuHostEvent.h): 1 recreate, also when the entry was already selected (the model that ran may have been
+// chosen elsewhere: WrongGPU's launcher or menu plugin); not saved: nothing changes, not even the index; 0: as before,
+// a new entry recreates the upscaler. False when the pick was not saved.
+static bool ApplyVersionPick(Upscaler backend, CustomFfxModule* customUpscaler, const State::FfxVersionList& versions,
+                             CustomOptional<int>& upscalerIndex, int n)
+{
+    auto& state = State::Instance();
+    HMODULE module = customUpscaler != nullptr ? customUpscaler->module.dll
+                     : state.api == API::DX12 || backend == Upscaler::FFX_on12 ? FfxApiProxy::UpscalerModule(versions.ids[n])
+                                                                              : nullptr;
+    const auto action = wronggpu_edition::OnVersionSelected(upscalerIndex.value_or_default(), n,
+                                                            NotifyHostSelected(module, versions.ids[n]));
+
+    if (action.notSaved)
+    {
+        ImGuiToast notification { ImGuiToastType::Warning, 10000 };
+        notification.setTitle("WrongGPU model choice");
+        notification.setContent("Not saved, try again. The model that runs did not change. See WrongGPU's log.");
+        ImGui::InsertNotification(notification);
+    }
+
+    if (action.setIndex)
+        upscalerIndex = n;
+
+    if (action.recreate)
+    {
+        state.newBackend = backend;
+        MARK_ALL_BACKENDS_CHANGED();
+    }
+
+    return !action.notSaved;
+}
+
+// WrongGPU edition, plugin interface 8: the version box of the custom FFX upscaler that is selected now (WrongGPU's
+// models), whichever tab is shown
+struct CustomVersionBox
+{
+    Upscaler backend = Upscaler::Reset;
+    CustomFfxModule* custom = nullptr;
+    CustomOptional<int>* index = nullptr;
+};
+
+static bool FindCustomVersionBox(Upscaler backend, CustomVersionBox& box)
+{
+    auto& state = State::Instance();
+    if (backend != Upscaler::FFX && backend != Upscaler::FFX_on12)
+        return false;
+
+    const auto name = SelectedCustom(backend, state.api);
+    auto* custom = SelectedCustomFfx(name, state.api);
+    if (custom == nullptr || custom->versions.names.empty())
+        return false;
+
+    box.backend = backend;
+    box.custom = custom;
+    box.index = &Config::Instance()->FfxUpscalerIndexFor(name);
+    return true;
+}
+
+static int FindVersionEntry(const State::FfxVersionList& versions, const char* name)
+{
+    for (int n = 0; n < (int) versions.names.size(); n++)
+    {
+        if (wronggpu_home::EntryNameMatches(versions.names[n], name))
+            return n;
+    }
+
+    return -1;
+}
+
+int32_t MenuCommon::WrongGpuUpscalerEntry(const char* name)
+{
+    CustomVersionBox box;
+    if (!FindCustomVersionBox(GetBackendCode(State::Instance().api), box))
+        return -1;
+
+    const int n = FindVersionEntry(box.custom->versions, name);
+    if (n < 0)
+        return -1;
+
+    return box.index->value_or_default() == n ? 1 : 0;
+}
+
+bool MenuCommon::SelectWrongGpuUpscalerEntry(const char* name, bool playerPick)
+{
+    CustomVersionBox box;
+    if (!FindCustomVersionBox(GetBackendCode(State::Instance().api), box))
+        return false;
+
+    const int n = FindVersionEntry(box.custom->versions, name);
+    if (n < 0)
+        return false;
+
+    if (playerPick)
+    {
+        LOG_INFO("WrongGPU: {} picked on the WrongGPU page", name);
+        return ApplyVersionPick(box.backend, box.custom, box.custom->versions, *box.index, n);
+    }
+
+    // Only what the box shows: the stored entry follows the model that runs (no call, no recreate)
+    if (box.index->value_or_default() != n)
+    {
+        *box.index = n;
+        LOG_INFO("WrongGPU: the version box now shows {}, the model that runs", name);
+    }
+
+    return true;
 }
 
 // Name without the w/Dx12 suffix, that one is shown as a tag in the list instead
@@ -3917,34 +4029,9 @@ void MenuCommon::RenderActiveUpscalerSettings(RenderMenuContext& ctx)
                     if (!ImGui::Selectable(StrFmt("%s%s##%d", prefix, versions->names[n], n).c_str(), ffxIndex == n))
                         continue;
 
-                    // WrongGPU edition: the selection goes to the upscaler's dll first (NotifyHostSelected), then
-                    // OnVersionSelected decides (misc/WrongGpuHostEvent.h): 1 recreate, also when the entry was already
-                    // selected (the model that ran may have been chosen elsewhere: WrongGPU's launcher or menu plugin);
-                    // not saved: nothing changes, not even the index; 0: as before, a new entry recreates the upscaler.
-                    HMODULE module = customUpscaler != nullptr ? customUpscaler->module.dll
-                                     : state.api == API::DX12 || currentBackend == Upscaler::FFX_on12
-                                         ? FfxApiProxy::UpscalerModule(versions->ids[n])
-                                         : nullptr;
-                    const auto action =
-                        wronggpu_edition::OnVersionSelected(ffxIndex, n, NotifyHostSelected(module, versions->ids[n]));
-
-                    if (action.notSaved)
-                    {
-                        ImGuiToast notification { ImGuiToastType::Warning, 10000 };
-                        notification.setTitle("WrongGPU model choice");
-                        notification.setContent(
-                            "Not saved, try again. The model that runs did not change. See WrongGPU's log.");
-                        ImGui::InsertNotification(notification);
-                    }
-
-                    if (action.setIndex)
-                        upscalerIndex = n;
-
-                    if (action.recreate)
-                    {
-                        state.newBackend = currentBackend;
-                        MARK_ALL_BACKENDS_CHANGED();
-                    }
+                    // WrongGPU edition: the upscaler's dll is told first, then OnVersionSelected decides
+                    // (ApplyVersionPick)
+                    ApplyVersionPick(currentBackend, customUpscaler, *versions, upscalerIndex, n);
                 }
 
                 ImGui::EndCombo();
@@ -9759,6 +9846,10 @@ static bool IsBoxPinned(const std::string& pinned, const char* id)
     return false;
 }
 
+// WrongGPU edition, plugin interface 8: a status bar, then the Upscaling and Frame generation cards with their Advanced
+// drawers (plugin_sdk/optiscaler_plugin.h, RegisterHomeCard / ReportHomeStatus)
+void MenuCommon::RenderWrongGpuPage(RenderMenuContext& ctx) { PluginApi::DrawHomePage(ctx.menuResScale, toneMapColor); }
+
 void MenuCommon::RenderCustomTab(RenderMenuContext& ctx)
 {
     auto config = ctx.config;
@@ -9913,6 +10004,8 @@ void MenuCommon::RenderMainMenuTabs(RenderMenuContext& ctx)
     // Boxes of a tab come from GetMenuBoxes, by the label of the tab
     // clang-format off
     static const Tab tabs[] = {
+        // WrongGPU edition, plugin interface 8: the WrongGPU page leads while a plugin registered a home card
+        { "wronggpu", "WrongGPU", RenderWrongGpuPage, [](RenderMenuContext&) { return PluginApi::HasHomePage(); } },
         { "main", "Custom", RenderCustomTab },
         { "main", "Upscaling", RenderUpscalerStateMessage },
         { "main", "Frame Gen" },
@@ -9926,7 +10019,8 @@ void MenuCommon::RenderMainMenuTabs(RenderMenuContext& ctx)
     };
     // clang-format on
 
-    constexpr int customTab = 0;
+    constexpr int wrongGpuTab = 0;
+    constexpr int customTab = 1;
     const bool customTabEnabled = config->CustomTabEnabled.value_or_default();
 
     // Tabs registered by plugins come after the built-in ones
@@ -9955,6 +10049,14 @@ void MenuCommon::RenderMainMenuTabs(RenderMenuContext& ctx)
     }
 
     selectedMenuTab = std::clamp(selectedMenuTab, 0, tabCount - 1);
+
+    // WrongGPU edition: the WrongGPU page is selected once, when it first shows up (plugins can register late)
+    static bool wrongGpuPageSelected = false;
+    if (!wrongGpuPageSelected && isTabVisible(wrongGpuTab))
+    {
+        wrongGpuPageSelected = true;
+        selectedMenuTab = wrongGpuTab;
+    }
 
     // Selected tab can disappear, pick the first one that's visible
     if (!isTabVisible(selectedMenuTab))
@@ -10026,6 +10128,12 @@ void MenuCommon::RenderMainMenuTabs(RenderMenuContext& ctx)
             drawList->AddText(
                 ImVec2(rectMin.x + 6.0f * menuResScale, rectMin.y + (tabHeight - ImGui::GetTextLineHeight()) * 0.5f),
                 ImGui::GetColorU32(ImGuiCol_Text), label);
+
+            // WrongGPU edition: the page's state as a dot at the end of its entry (the worst state of the page)
+            if (!pluginTab && i == wrongGpuTab)
+                PluginApi::DrawHomeStateDot(ImVec2(rectMax.x - 10.0f * menuResScale, (rectMin.y + rectMax.y) * 0.5f),
+                                            menuResScale, toneMapColor);
+
             drawList->PopClipRect();
         }
 
@@ -10044,8 +10152,9 @@ void MenuCommon::RenderMainMenuTabs(RenderMenuContext& ctx)
 
         ImGui::TextDisabled("SR");
         ImGui::SameLine(0.0f, 8.0f * menuResScale);
+        // WrongGPU edition: the plugin and custom upscaler names are shortened to fit the sidebar ("M Fast")
         if (std::string pluginName; PluginUpscaler(currentFeature, &pluginName))
-            ImGui::TextColored(StatusOk(), "%s", pluginName.c_str());
+            PluginApi::DrawSidebarRow(StatusOk(), pluginName, true, nullptr);
         else if (currentFeature == nullptr || !currentFeature->IsInited())
             ImGui::TextDisabled("None");
         else if (currentFeature->IsFrozen())
@@ -10055,7 +10164,8 @@ void MenuCommon::RenderMainMenuTabs(RenderMenuContext& ctx)
             const float renderWidth = (float) currentFeature->RenderWidth();
             const float upscaleRatio = renderWidth > 0.0f ? (float) currentFeature->TargetWidth() / renderWidth : 0.0f;
 
-            ImGui::TextColored(StatusOk(), "%s (%.2f)", currentFeature->ShownShortName().c_str(), upscaleRatio);
+            PluginApi::DrawSidebarRow(StatusOk(), StrFmt("%s (%.2f)", currentFeature->ShownShortName().c_str(), upscaleRatio),
+                                      true, nullptr);
         }
 
         ImGui::TextDisabled("FG");
@@ -10077,9 +10187,10 @@ void MenuCommon::RenderMainMenuTabs(RenderMenuContext& ctx)
                                : report.generating           ? StatusOk()
                                : report.state == "Real only" ? StatusWarn()
                                                              : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
-            ImGui::TextColored(color, "%s %s", report.name.c_str(), report.state.c_str());
-            if (!ctx.pluginFrameGen.text.empty())
-                ShowTooltip(ctx.pluginFrameGen.text.c_str());
+            // WrongGPU edition: shortened to fit the sidebar, the state alone first ("4x Precise"), then cut with
+            // "..."; the full row and the plugin's text on hover
+            PluginApi::DrawSidebarRow(color, report.name.empty() ? report.state : report.name + " " + report.state,
+                                      false, ctx.pluginFrameGen.text.c_str());
         }
         else if (activeNvngxFg != FGNvngxReplacement::None)
         {
@@ -10142,6 +10253,8 @@ void MenuCommon::RenderMainMenuTabs(RenderMenuContext& ctx)
                       ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     if (selectedMenuTab >= builtinTabCount)
     {
+        _wrongGpuPageShown = false;
+
         // Own ID per tab, so every tab remembers its scroll position
         ImGui::PushID(selectedMenuTab);
         ImGui::BeginChild("##MenuTabBody", ImVec2(0.0f, 0.0f));
@@ -10154,6 +10267,7 @@ void MenuCommon::RenderMainMenuTabs(RenderMenuContext& ctx)
     else
     {
         const Tab& tab = tabs[selectedMenuTab];
+        _wrongGpuPageShown = selectedMenuTab == wrongGpuTab;
 
         // Own ID per tab, so every tab remembers its scroll position
         ImGui::PushID(selectedMenuTab);
@@ -10358,13 +10472,20 @@ void MenuCommon::RenderMainMenuBottomBar(RenderMenuContext& ctx)
     const auto closeLabel = "Close";
 
     auto& style = ImGui::GetStyle();
-    float rightButtonsWidth = ImGui::CalcTextSize(saveLabel, nullptr, true).x +
-                              ImGui::CalcTextSize(closeLabel, nullptr, true).x + style.FramePadding.x * 4.0f + 6.0f;
+
+    // WrongGPU edition, plugin interface 8: the WrongGPU page saves every change for the game as it is made, so it
+    // says so instead of offering Save Settings (OptiScaler's own tabs keep the button)
+    const float saveWidth = _wrongGpuPageShown ? PluginApi::HomeSaveStateWidth(ctx.menuResScale)
+                                               : ImGui::CalcTextSize(saveLabel, nullptr, true).x + style.FramePadding.x * 2.0f;
+    float rightButtonsWidth =
+        saveWidth + ImGui::CalcTextSize(closeLabel, nullptr, true).x + style.FramePadding.x * 2.0f + 6.0f;
 
     float avail = ImGui::GetContentRegionAvail().x;
     ImGui::SetCursorPosX(ImGui::GetCursorPosX() + avail - rightButtonsWidth);
 
-    if (ImGui::Button(saveLabel))
+    if (_wrongGpuPageShown)
+        PluginApi::DrawHomeSaveState(ctx.menuResScale, toneMapColor);
+    else if (ImGui::Button(saveLabel))
         config->SaveIni();
 
     ImGui::SameLine(0.0f, 6.0f);
@@ -10704,7 +10825,8 @@ void MenuCommon::RenderMainMenuWindow(RenderMenuContext& ctx)
     ImGuiWindowFlags mainFlags = ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoCollapse |
                                  ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
 
-    const float menuWidth = std::min(680.0f * menuResScale, io.DisplaySize.x - 20.0f);
+    // WrongGPU edition: 780 (was 680), so the WrongGPU page's two cards fit side by side next to the sidebar
+    const float menuWidth = std::min(780.0f * menuResScale, io.DisplaySize.x - 20.0f);
     const float maxMenuHeight = io.DisplaySize.y - 20.0f;
     const float minMenuHeight = std::min(300.0f * menuResScale, maxMenuHeight);
     const float menuHeight =

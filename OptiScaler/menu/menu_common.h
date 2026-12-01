@@ -224,6 +224,9 @@ class MenuCommon
     static const MenuBox* GetMenuBoxes(size_t& count);
     static void RenderMenuBox(RenderMenuContext& ctx, const MenuBox& box);
     static void RenderCustomTab(RenderMenuContext& ctx);
+    // WrongGPU edition, plugin interface 8: the WrongGPU page (PluginApi::DrawHomePage), first in the sidebar
+    static void RenderWrongGpuPage(RenderMenuContext& ctx);
+    inline static bool _wrongGpuPageShown = false; // the page was the tab drawn this frame (the footer differs)
     static void RenderCustomTabSettings(RenderMenuContext& ctx);
     static void RenderStatusInfo(RenderMenuContext& ctx);
     static void RenderDetectedInfo(RenderMenuContext& ctx);
@@ -267,6 +270,12 @@ class MenuCommon
     static void VulkanInited() { _vulkanReady = true; }
     static bool IsInited() { return _isInited; }
     static bool IsVisible() { return _isVisible; }
+
+    // WrongGPU edition, plugin interface 8 (UpscalerEntry / SelectUpscalerEntry): the version box of the custom FFX
+    // upscaler selected now, by an entry's name without its hidden "##" part. Entry: -1 not listed, 0 listed, 1 the
+    // stored entry. Select with playerPick: as a pick in the box; without: only the stored entry (display).
+    static int32_t WrongGpuUpscalerEntry(const char* name);
+    static bool SelectWrongGpuUpscalerEntry(const char* name, bool playerPick);
     static HWND Handle() { return _handle; }
 
     // Texture should cover the whole display, uvScale is the part of it matching the display

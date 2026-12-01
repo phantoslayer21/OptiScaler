@@ -42,7 +42,7 @@ extern "C"
 {
 #endif
 
-#define OPTI_PLUGIN_API_VERSION 7
+#define OPTI_PLUGIN_API_VERSION 8
 
     // Handle of the calling plugin, given to OptiPluginInit
     typedef struct OptiPlugin OptiPlugin;
@@ -133,6 +133,25 @@ extern "C"
     } OptiFrameGenSeverity;
 
     // Version 7: RenderOverlayLayer results.
+    // Version 8: the parts of the WrongGPU page (ReportHomeStatus / RegisterHomeCard)
+    typedef enum OptiHomeSlot
+    {
+        OptiHome_Upscaling = 0,         // a card and a status bar entry
+        OptiHome_RayReconstruction = 1, // a status bar entry; while it is Ok it also names the Upscaling card's state
+        OptiHome_FrameGeneration = 2,   // a card and a status bar entry
+        OptiHome_Saving = 3,            // the page's footer: Ok "Saved for this game", Error "Not saved: <value>"
+    } OptiHomeSlot;
+
+    // Version 8: how Segmented draws one item
+    typedef enum OptiSegmentState
+    {
+        OptiSegment_Normal = 0,
+        OptiSegment_Running = 1,     // tagged RUNNING (the item that is in use; draw it as the current item too)
+        OptiSegment_Loading = 2,     // outlined, tagged LOADING (a switch to it is in progress)
+        OptiSegment_Pick = 3,        // dashed, tagged YOUR PICK (chosen, but it can't run right now)
+        OptiSegment_Unavailable = 4, // greyed, not clickable, tagged NOT SET UP
+    } OptiSegmentState;
+
     typedef enum OptiOverlayLayerResult
     {
         OptiOverlayLayer_Failed = 0, // nothing queued, fence not signalled (the host cannot draw yet, or a bad target)
@@ -313,6 +332,48 @@ extern "C"
         // the state text. Kept until the plugin reports another one or a new report goes stale; false when the plugin
         // does not own the FG output or the value is unknown.
         bool (*ReportFrameGenerationSeverity)(OptiPlugin* plugin, uint32_t severity);
+
+        // Version 8 -------------------------------------------------------------------------------------------
+        // The WrongGPU page: the first entry of the sidebar while any plugin registered a home card. A status bar on
+        // top (one entry per slot, worst state first), then two cards, Upscaling and Frame generation, each with an
+        // Advanced drawer. The page replaces Save Settings with "Saved for this game" (OptiHome_Saving).
+
+        // Draws into the card of `card` (OptiHome_Upscaling or OptiHome_FrameGeneration), ordered by `order` (lowest
+        // first) when several plugins share a card. drawAdvanced (may be NULL) draws inside the card's Advanced
+        // drawer. Called while the page is shown. One registration per plugin and card; false otherwise.
+        bool (*RegisterHomeCard)(OptiPlugin* plugin, uint32_t card, int32_t order, OptiDrawTabFn draw,
+                                 OptiDrawTabFn drawAdvanced, void* userData);
+        // The state of `slot` (OptiHomeSlot): word is the short state ("Working", "Stopped"), value the short fact
+        // ("Model M Fast", "4x"), severity an OptiFrameGenSeverity (Ok, Warning, Idle, Error). Strings are copied. A
+        // report older than 2 s no longer shows (OptiHome_Saving never expires). Any thread.
+        void (*ReportHomeStatus)(OptiPlugin* plugin, uint32_t slot, const char* word, const char* value,
+                                 uint32_t severity);
+
+        // Widgets for home cards (any draw callback, like the other widgets).
+        // A row of buttons; states (may be NULL) holds one OptiSegmentState per item. Returns true when the player
+        // clicked an item other than *current, which is then set to it. Unavailable items can't be clicked.
+        bool (*Segmented)(const char* id, int32_t* current, const char* const* items, const uint32_t* states,
+                          int32_t itemCount);
+        bool (*Toggle)(const char* label, bool* value); // a switch, true when changed
+        bool (*PrimaryButton)(const char* label);       // the one action of a card, true when clicked
+        void (*Badge)(const char* text, uint32_t severity);
+        // Text larger than the body text (scale 1.0 to 3.0), then note (may be NULL) in body text on its baseline
+        void (*Heading)(const char* text, float scale, const char* note);
+        // A looping bar for work with no known end
+        void (*ProgressIndeterminate)(const char* id);
+        // A value the player can't change here (a padlock, the value, then the note)
+        void (*LockedValue)(const char* value, const char* note);
+        // One numbered step of a fix ("1", then the text)
+        void (*Step)(int32_t number, const char* text);
+
+        // The custom upscaler's version list (the version box of the Upscaling tab), by a version's name without
+        // the hidden "##" part ("WrongGPU Model K"): -1 not listed, 0 listed, 1 the stored entry. These two only work
+        // inside a draw callback (the render thread, where the menu changes the upscaler).
+        int32_t (*UpscalerEntry)(OptiPlugin* plugin, const char* name);
+        // Selects that entry. playerPick: as if the player picked it in the version box (its upscaler is told first,
+        // then it is recreated); false: only the stored entry changes, so the box shows what runs (no call, no
+        // recreate). False when the entry is not listed or the upscaler refused the pick.
+        bool (*SelectUpscalerEntry)(OptiPlugin* plugin, const char* name, bool playerPick);
 
     } OptiPluginApi;
 

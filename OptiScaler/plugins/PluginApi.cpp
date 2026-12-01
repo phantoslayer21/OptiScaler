@@ -6,6 +6,8 @@
 #include "menu/menu_common.h"
 #include "menu/menu_overlay_dx.h"
 #include "misc/WrongGpuOverlayLayer.h"
+#include "misc/WrongGpuHomePage.h"
+#include "menu/WrongGpuPage.h"
 
 #include <imgui/imgui_internal.h>
 
@@ -40,6 +42,19 @@ std::vector<HMODULE> _initedModules;
 std::vector<std::shared_ptr<PluginTab>> _tabs;
 std::vector<std::shared_ptr<PluginTab>> _cards; // Custom tab cards, name is the card title
 std::vector<std::shared_ptr<PluginTab>> _frameGenSections;
+
+// Plugin interface 8: the WrongGPU page's cards (under _mutex) and the state its plugins report (under _homeMutex)
+struct HomeCard
+{
+    OptiPlugin* plugin = nullptr;
+    uint32_t card = 0;
+    int32_t order = 0;
+    std::shared_ptr<PluginTab> main;
+    std::shared_ptr<PluginTab> advanced; // null without an Advanced callback
+};
+std::vector<HomeCard> _homeCards; // by card, then order
+wronggpu_home::Board _homeBoard;
+std::mutex _homeMutex;
 std::mutex _mutex;
 
 ExternalFrameGenerationState _frameGenState;
@@ -846,6 +861,127 @@ void Api_Log(OptiPlugin* plugin, OptiLogLevel level, const char* message)
     }
 }
 
+// Plugin interface 8: the WrongGPU page (drawn by menu/WrongGpuPage.cpp) ------------------------------
+
+wronggpu_page::Ctx DrawCtx()
+{
+    wronggpu_page::Ctx ctx;
+    ctx.scale = _menuScale;
+    ctx.map = _draw != nullptr ? _draw->colorMap : nullptr;
+    ctx.disabled = _draw != nullptr && _draw->disabled;
+    return ctx;
+}
+
+bool Api_RegisterHomeCard(OptiPlugin* plugin, uint32_t card, int32_t order, OptiDrawTabFn draw, OptiDrawTabFn drawAdvanced,
+                          void* userData)
+{
+    if (plugin == nullptr || draw == nullptr ||
+        (card != wronggpu_home::kUpscaling && card != wronggpu_home::kFrameGeneration))
+        return false;
+
+    const char* title = card == wronggpu_home::kUpscaling ? "Upscaling" : "Frame generation";
+
+    std::lock_guard<std::mutex> lock(_mutex);
+    if (std::ranges::any_of(_homeCards, [&](const HomeCard& c) { return c.plugin == plugin && c.card == card; }))
+        return false;
+
+    HomeCard entry;
+    entry.plugin = plugin;
+    entry.card = card;
+    entry.order = order;
+    entry.main = std::make_shared<PluginTab>();
+    entry.main->plugin = plugin;
+    entry.main->name = title;
+    entry.main->draw = draw;
+    entry.main->userData = userData;
+    if (drawAdvanced != nullptr)
+    {
+        entry.advanced = std::make_shared<PluginTab>();
+        entry.advanced->plugin = plugin;
+        entry.advanced->name = std::string(title) + " Advanced";
+        entry.advanced->draw = drawAdvanced;
+        entry.advanced->userData = userData;
+    }
+
+    // By card, then order; equal orders keep the registration order
+    const auto at = std::upper_bound(_homeCards.begin(), _homeCards.end(), entry,
+                                     [](const HomeCard& a, const HomeCard& b)
+                                     { return a.card != b.card ? a.card < b.card : a.order < b.order; });
+    _homeCards.insert(at, std::move(entry));
+
+    LOG_INFO("[{}] Registered a WrongGPU page card: {} (order {})", plugin->name, title, order);
+    return true;
+}
+
+void Api_ReportHomeStatus(OptiPlugin* plugin, uint32_t slot, const char* word, const char* value, uint32_t severity)
+{
+    if (plugin == nullptr)
+        return;
+
+    std::lock_guard<std::mutex> lock(_homeMutex);
+    _homeBoard.Report(slot, word, value, severity, GetTickCount64());
+}
+
+bool Api_Segmented(const char* id, int32_t* current, const char* const* items, const uint32_t* states, int32_t itemCount)
+{
+    return _draw != nullptr && wronggpu_page::Segmented(DrawCtx(), id, current, items, states, itemCount);
+}
+
+bool Api_Toggle(const char* label, bool* value) { return _draw != nullptr && wronggpu_page::Toggle(DrawCtx(), label, value); }
+
+bool Api_PrimaryButton(const char* label) { return _draw != nullptr && wronggpu_page::PrimaryButton(DrawCtx(), label); }
+
+void Api_Badge(const char* text, uint32_t severity)
+{
+    if (_draw != nullptr && text != nullptr)
+        wronggpu_page::Badge(DrawCtx(), text, severity);
+}
+
+void Api_Heading(const char* text, float scale, const char* note)
+{
+    if (_draw != nullptr)
+        wronggpu_page::Heading(DrawCtx(), text, scale, note);
+}
+
+void Api_ProgressIndeterminate(const char* id)
+{
+    (void) id;
+    if (_draw != nullptr)
+        wronggpu_page::ProgressIndeterminate(DrawCtx());
+}
+
+void Api_LockedValue(const char* value, const char* note)
+{
+    if (_draw != nullptr)
+        wronggpu_page::LockedValue(DrawCtx(), value, note);
+}
+
+void Api_Step(int32_t number, const char* text)
+{
+    if (_draw != nullptr)
+        wronggpu_page::Step(DrawCtx(), number, text);
+}
+
+int32_t Api_UpscalerEntry(OptiPlugin* plugin, const char* name)
+{
+    if (plugin == nullptr || name == nullptr || _draw == nullptr)
+        return -1;
+
+    return MenuCommon::WrongGpuUpscalerEntry(name);
+}
+
+bool Api_SelectUpscalerEntry(OptiPlugin* plugin, const char* name, bool playerPick)
+{
+    if (plugin == nullptr || name == nullptr || _draw == nullptr)
+        return false;
+
+    const bool done = MenuCommon::SelectWrongGpuUpscalerEntry(name, playerPick);
+    if (playerPick || !done)
+        LOG_INFO("[{}] {} {}: {}", plugin->name, playerPick ? "Picked" : "Version box shows", name,
+                 done ? "done" : "not done");
+    return done;
+}
+
 const OptiPluginApi _api = {
     .size = sizeof(OptiPluginApi),
     .version = OPTI_PLUGIN_API_VERSION,
@@ -904,10 +1040,23 @@ const OptiPluginApi _api = {
     .RenderOverlayLayer = Api_RenderOverlayLayer,
     .ReportOverlayVisibility = Api_ReportOverlayVisibility,
     .ReportFrameGenerationSeverity = Api_ReportFrameGenerationSeverity,
+
+    .RegisterHomeCard = Api_RegisterHomeCard,
+    .ReportHomeStatus = Api_ReportHomeStatus,
+    .Segmented = Api_Segmented,
+    .Toggle = Api_Toggle,
+    .PrimaryButton = Api_PrimaryButton,
+    .Badge = Api_Badge,
+    .Heading = Api_Heading,
+    .ProgressIndeterminate = Api_ProgressIndeterminate,
+    .LockedValue = Api_LockedValue,
+    .Step = Api_Step,
+    .UpscalerEntry = Api_UpscalerEntry,
+    .SelectUpscalerEntry = Api_SelectUpscalerEntry,
 };
 
 // Runs one tab or card callback with the widget state set up, a crash in it disables that entry
-void DrawEntry(PluginTab& tab, float menuScale, ImVec4 (*colorMap)(const ImVec4&), bool asCard)
+void DrawEntry(PluginTab& tab, float menuScale, ImVec4 (*colorMap)(const ImVec4&), bool asCard, float itemWidth = 0.0f)
 {
     _menuScale = menuScale;
 
@@ -932,7 +1081,8 @@ void DrawEntry(PluginTab& tab, float menuScale, ImVec4 (*colorMap)(const ImVec4&
 
     ImGui::PushID(tab.plugin->name.c_str());
     ImGui::PushID(tab.name.c_str());
-    ImGui::PushItemWidth(220.0f * menuScale);
+    // A home card's widgets fill the card (-FLT_MIN), a tab's and a Custom card's are 220 wide
+    ImGui::PushItemWidth(itemWidth != 0.0f ? itemWidth : 220.0f * menuScale);
 
     _draw = &state;
     const bool finished = CallDraw(tab.draw, tab.userData);
@@ -1030,6 +1180,7 @@ void PluginApi::InitPlugin(HMODULE module, PFN_OptiPluginInit init, const std::f
     std::erase_if(_tabs, [plugin](const auto& tab) { return tab->plugin == plugin; });
     std::erase_if(_cards, [plugin](const auto& card) { return card->plugin == plugin; });
     std::erase_if(_frameGenSections, [plugin](const auto& section) { return section->plugin == plugin; });
+    std::erase_if(_homeCards, [plugin](const auto& card) { return card.plugin == plugin; });
 }
 
 std::vector<PluginApi::TabInfo> PluginApi::GetTabs()
@@ -1073,6 +1224,107 @@ bool PluginApi::DrawCustomCards(float menuScale, ImVec4 (*colorMap)(const ImVec4
         DrawEntry(*card, menuScale, colorMap, true);
 
     return !cards.empty();
+}
+
+// Plugin interface 8: the WrongGPU page ------------------------------
+
+namespace
+{
+wronggpu_home::View HomeViewNow()
+{
+    std::lock_guard<std::mutex> lock(_homeMutex);
+    return wronggpu_home::Describe(_homeBoard, GetTickCount64());
+}
+
+struct HomeDrawState
+{
+    std::vector<HomeCard> cards;
+    float menuScale = 1.0f;
+    ImVec4 (*colorMap)(const ImVec4&) = nullptr;
+};
+
+// The page's CardSource: each plugin callback runs inside DrawEntry's crash guard, widgets filling the card
+bool HomeHasContent(uint32_t card, void* user)
+{
+    const auto* s = static_cast<HomeDrawState*>(user);
+    return std::ranges::any_of(s->cards, [card](const HomeCard& c) { return c.card == card; });
+}
+
+bool HomeHasAdvanced(uint32_t card, void* user)
+{
+    const auto* s = static_cast<HomeDrawState*>(user);
+    return std::ranges::any_of(s->cards, [card](const HomeCard& c) { return c.card == card && c.advanced != nullptr; });
+}
+
+void HomeDrawCard(uint32_t card, bool advanced, void* user)
+{
+    auto* s = static_cast<HomeDrawState*>(user);
+    for (const auto& entry : s->cards)
+    {
+        if (entry.card != card)
+            continue;
+        const auto& tab = advanced ? entry.advanced : entry.main;
+        if (tab != nullptr)
+            DrawEntry(*tab, s->menuScale, s->colorMap, false, -FLT_MIN);
+    }
+}
+
+wronggpu_page::Ctx HostCtx(float menuScale, ImVec4 (*colorMap)(const ImVec4&))
+{
+    wronggpu_page::Ctx ctx;
+    ctx.scale = menuScale;
+    ctx.map = colorMap;
+    return ctx;
+}
+} // namespace
+
+bool PluginApi::HasHomePage()
+{
+    std::lock_guard<std::mutex> lock(_mutex);
+    return !_homeCards.empty();
+}
+
+void PluginApi::DrawHomePage(float menuScale, ImVec4 (*colorMap)(const ImVec4&))
+{
+    _menuScale = menuScale;
+
+    HomeDrawState state;
+    state.menuScale = menuScale;
+    state.colorMap = colorMap;
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        state.cards = _homeCards;
+    }
+
+    // The plugins report from their card callbacks, so the bar shows what the last frame's cards said
+    wronggpu_page::CardSource source;
+    source.hasContent = HomeHasContent;
+    source.hasAdvanced = HomeHasAdvanced;
+    source.draw = HomeDrawCard;
+    source.user = &state;
+    wronggpu_page::DrawPage(HostCtx(menuScale, colorMap), HomeViewNow(), source);
+}
+
+void PluginApi::DrawHomeStateDot(ImVec2 center, float menuScale, ImVec4 (*colorMap)(const ImVec4&))
+{
+    wronggpu_page::DrawStateDot(HostCtx(menuScale, colorMap), center, HomeViewNow().pillSeverity);
+}
+
+float PluginApi::HomeSaveStateWidth(float menuScale)
+{
+    return wronggpu_page::SaveStateWidth(HostCtx(menuScale, nullptr), HomeViewNow());
+}
+
+void PluginApi::DrawHomeSaveState(float menuScale, ImVec4 (*colorMap)(const ImVec4&))
+{
+    wronggpu_page::DrawSaveState(HostCtx(menuScale, colorMap), HomeViewNow());
+}
+
+void PluginApi::DrawSidebarRow(const ImVec4& color, const std::string& full, bool upscalerRow, const char* tooltip)
+{
+    // The SR row can name the running model's mode from the page ("Model M Fast"), only while the page shows
+    const std::string pageValue = upscalerRow && HasHomePage() ? HomeViewNow().bar[0].value : std::string();
+    wronggpu_page::SidebarRow(color, full, pageValue, tooltip);
 }
 
 ExternalFrameGenerationActivity PluginApi::ExternalFrameGeneration()
