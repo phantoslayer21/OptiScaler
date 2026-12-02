@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace wronggpu_edition
@@ -76,6 +77,27 @@ inline char ModelOfName(const char* name)
 
     const char m = name[n];
     return (m == 'M' || m == 'K' || m == 'L') && (name[n + 1] == 0 || name[n + 1] == '#') ? m : 0;
+}
+
+// WrongGpuRunningModelV1 (WrongGPU's include/wronggpu_host_event.h): the model WrongGPU's dll runs now, 'M' / 'K' / 'L',
+// 0 while none runs.
+using PfnRunningModel = int32_t (*)();
+
+// The name the host shows for WrongGPU's upscaler (the FPS overlay's "DLSS -> ..." line, the sidebar): the entry the
+// upscaler was created with ("WrongGPU Model M") names the model the dll runs instead when that differs, since WrongGPU's
+// model choice record decides what runs, not the stored entry (beta 2: the overlay said Model M while Model L ran). Any
+// other name, or no model running, stays as it is.
+inline std::string RunningModelName(const std::string& shown, int32_t running)
+{
+    static const char kPrefix[] = "WrongGPU Model ";
+    const char m = ModelOfName(shown.c_str());
+
+    if (m == 0 || (running != 'M' && running != 'K' && running != 'L') || running == m)
+        return shown;
+
+    std::string out = shown;
+    out[sizeof(kPrefix) - 1] = static_cast<char>(running);
+    return out;
 }
 
 // True when WrongGPU's model entries in a version list (the names the dll returned, in its order: the index stored in

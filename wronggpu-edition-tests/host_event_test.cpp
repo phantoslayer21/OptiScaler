@@ -790,6 +790,15 @@ int main()
     CHECK(ModelOfName("WrongGPU Model Q") == 0 && ModelOfName("FSR 3.1.4") == 0 && ModelOfName(nullptr) == 0);
     CHECK(ModelOfName("WrongGPU Model LX") == 0);
 
+    // the shown name follows the model WrongGPU's dll runs (the overlay's "DLSS -> WrongGPU Model L" while L runs)
+    CHECK(RunningModelName("WrongGPU Model M", 'L') == "WrongGPU Model L");
+    CHECK(RunningModelName("WrongGPU Model K##3.1.0", 'M') == "WrongGPU Model M##3.1.0");
+    CHECK(RunningModelName("WrongGPU Model L", 'L') == "WrongGPU Model L");
+    CHECK(RunningModelName("WrongGPU Model M", 0) == "WrongGPU Model M");    // none runs (AMD's upscaler, not started)
+    CHECK(RunningModelName("WrongGPU Model M", 'Q') == "WrongGPU Model M");  // not a model
+    CHECK(RunningModelName("FSR 3.1.4", 'L') == "FSR 3.1.4");                // not WrongGPU's entry
+    CHECK(RunningModelName("WrongGPU Model M (2.00)", 'L') == "WrongGPU Model M (2.00)");  // not an entry name
+
     // the list order against wg_model_entries.h: M, then K, then L, as each build lists them (AMD's versions follow)
     CHECK(ListOrderMatches({ "WrongGPU Model M##3.1.0", "WrongGPU Model K##3.1.0", "WrongGPU Model L##3.1.0", "3.1.5" }));
     CHECK(ListOrderMatches({ "WrongGPU Model M##3.1.0", "WrongGPU Model L##3.1.0", "3.1.5", "2.3.4" }));

@@ -593,10 +593,20 @@ inline std::string StrFmt(const char* fmt, ...)
     return out;
 }
 
+// WrongGPU edition: a custom upscaler's own name, WrongGPU's entry named after the model that runs
+// (wronggpu_edition::RunningModelName: the stored entry is not what decides WrongGPU's model)
+static std::string ShownCustomName(IFeature* feature)
+{
+    auto name = feature->DisplayName();
+    if (!name.empty() && wronggpu_edition::ModelOfName(name.c_str()) != 0)
+        name = wronggpu_edition::RunningModelName(name, MenuCommon::WrongGpuRunningModel());
+    return name;
+}
+
 static std::string NameWithVersion(IFeature* feature)
 {
     // A custom upscaler goes by its own name for the chosen version, not by the FSR version parsed from it
-    if (auto name = feature->DisplayName(); !name.empty())
+    if (auto name = ShownCustomName(feature); !name.empty())
         return name;
 
     const auto version = feature->Version();
@@ -1186,6 +1196,30 @@ static bool FindCustomVersionBox(Upscaler backend, CustomVersionBox& box)
     box.custom = custom;
     box.index = &Config::Instance()->FfxUpscalerIndexFor(name);
     return true;
+}
+
+// The selected custom FFX upscaler's WrongGpuRunningModelV1, resolved once per dll (the overlay asks every frame)
+int32_t MenuCommon::WrongGpuRunningModel()
+{
+    auto& state = State::Instance();
+    const Upscaler backend = GetBackendCode(state.api);
+    if (backend != Upscaler::FFX && backend != Upscaler::FFX_on12)
+        return 0;
+
+    auto* custom = SelectedCustomFfx(SelectedCustom(backend, state.api), state.api);
+    HMODULE module = custom != nullptr ? custom->module.dll : nullptr;
+
+    static HMODULE resolvedFor = nullptr;
+    static wronggpu_edition::PfnRunningModel running = nullptr;
+    if (module != resolvedFor)
+    {
+        resolvedFor = module;
+        running = module != nullptr ? reinterpret_cast<wronggpu_edition::PfnRunningModel>(
+                                          reinterpret_cast<void*>(GetProcAddress(module, "WrongGpuRunningModelV1")))
+                                    : nullptr;
+    }
+
+    return running != nullptr ? running() : 0;
 }
 
 static int FindVersionEntry(const State::FfxVersionList& versions, const char* name)
@@ -3799,7 +3833,7 @@ void MenuCommon::RenderUpscalerStateMessage(RenderMenuContext& ctx)
             ImGui::SetWindowFontScale(menuResScale * 2.0f);
 
         ImGui::PushTextWrapPos(0.0f);
-        const auto customName = currentFeature->DisplayName();
+        const auto customName = ShownCustomName(currentFeature);
         ImGui::Text("%s active, but currently not used by the game\nPlease load into the game",
                     customName.empty() ? currentFeature->Name().c_str() : customName.c_str());
         ImGui::PopTextWrapPos();
@@ -10164,7 +10198,10 @@ void MenuCommon::RenderMainMenuTabs(RenderMenuContext& ctx)
             const float renderWidth = (float) currentFeature->RenderWidth();
             const float upscaleRatio = renderWidth > 0.0f ? (float) currentFeature->TargetWidth() / renderWidth : 0.0f;
 
-            PluginApi::DrawSidebarRow(StatusOk(), StrFmt("%s (%.2f)", currentFeature->ShownShortName().c_str(), upscaleRatio),
+            const auto custom = ShownCustomName(currentFeature);
+            PluginApi::DrawSidebarRow(StatusOk(),
+                                      StrFmt("%s (%.2f)", custom.empty() ? currentFeature->ShortName().c_str() : custom.c_str(),
+                                             upscaleRatio),
                                       true, nullptr);
         }
 

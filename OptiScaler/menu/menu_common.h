@@ -276,6 +276,9 @@ class MenuCommon
     // stored entry. Select with playerPick: as a pick in the box; without: only the stored entry (display).
     static int32_t WrongGpuUpscalerEntry(const char* name);
     static bool SelectWrongGpuUpscalerEntry(const char* name, bool playerPick);
+    // WrongGPU edition: the model the selected custom FFX upscaler's dll runs now (its WrongGpuRunningModelV1: 'M' / 'K' /
+    // 'L'), 0 for none or a dll without the export. The overlay and the sidebar name it instead of the stored entry.
+    static int32_t WrongGpuRunningModel();
     static HWND Handle() { return _handle; }
 
     // Texture should cover the whole display, uvScale is the part of it matching the display
