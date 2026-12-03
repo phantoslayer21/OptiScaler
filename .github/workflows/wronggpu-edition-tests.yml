@@ -2,7 +2,7 @@ name: WrongGPU edition tests
 on: [push, pull_request]
 jobs:
   host-event:
-    name: Version box, WrongGPU's list order, the overlay layer gate, the menu key, the WrongGPU page, the low latency timings and the overlay readout
+    name: Version box, WrongGPU's list order, the overlay layer gate, the menu key, the WrongGPU page, the low latency timings, the overlay readout and the Frame Gen Time
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4.2.2
@@ -39,3 +39,8 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           cl /nologo /EHsc /std:c++17 /W4 /WX /I OptiScaler/misc wronggpu-edition-tests/overlay_readout_test.cpp /Fe:overlay_readout_test.exe
           ./overlay_readout_test.exe
+      - name: Build and run wronggpu-edition-tests/frame_gen_time_test.cpp
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cl /nologo /EHsc /std:c++17 /W4 /WX /I OptiScaler/misc wronggpu-edition-tests/frame_gen_time_test.cpp /Fe:frame_gen_time_test.exe
+          ./frame_gen_time_test.exe

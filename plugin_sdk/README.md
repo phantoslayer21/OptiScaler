@@ -56,6 +56,11 @@ A page of its own, first in the sidebar, for a plugin set that runs the game's u
 - Widgets made for the cards: `Segmented` (a row of buttons; give each item an `OptiSegmentState` to mark the item in use, a switch in progress, a choice that can't run, or one that isn't available), `Toggle`, `PrimaryButton` (a card's one action), `Badge`, `Heading` (large text with a note on its baseline), `ProgressIndeterminate`, `LockedValue` (a value set elsewhere, with a note saying where) and `Step` (numbered fix steps).
 - `UpscalerEntry` / `SelectUpscalerEntry` reach the custom upscaler's version box by entry name, inside a draw callback.
 
+## Frame generation GPU time (version 9)
+
+- The plugin that owns the FG output calls `ReportFrameGenerationTime(plugin, gpuTimeMs, generatedImages)` a few times per second while it generates: the GPU time its frame generation took per game frame (all the generated images of that frame and the copies that prepare them for the screen), from GPU timestamps, read without waiting. OptiScaler shows it as "Frame Gen Time" (current and average) in the FPS overlay and under the upscaler time in the menu footer.
+- 0, a report older than 500 ms, or a plugin that never calls the function shows "n/a"; without an external FG owner the readout is not shown. Check for the field with `OPTI_API_HAS(api, ReportFrameGenerationTime)` so an older OptiScaler is fine.
+
 ## Sample
 
 [`sample/`](sample) contains a plugin that uses every function of the API.

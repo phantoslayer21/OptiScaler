@@ -144,5 +144,13 @@ This branch is OptiScaler with a few changes for the WrongGPU upscaler. It is bu
     "shown/game". (c) The menu's header named the API "Unknown" when only the plugin's ray reconstruction ran (no
     OptiScaler upscaler was created); it now falls back to the swap chain's API, as the FPS overlay does. The logic is
     `OptiScaler/misc/WrongGpuOverlayReadout.h`, tested by `wronggpu-edition-tests/overlay_readout_test.cpp`.
+13. **Plugin interface, version 9: Frame Gen Time.** `ReportFrameGenerationTime` (appended to the table, so an older
+    plugin simply never calls it) lets the FG owner report the GPU time its frame generation took per game frame: all
+    the generated images of that frame and the copies that prepare them for the screen, from GPU timestamps. The FPS
+    overlay gets a "Frame Gen Time" row (key `framegen`, shown from the Full overlay type on, like Upscaler Time) with
+    the value and its average, and the menu footer a "Frame gen GPU time" line under the upscaler time. Without an
+    external FG owner neither is shown. While the owner does not generate, has not reported for 500 ms, or reports 0,
+    both read "n/a", never 0.00 ms; the average starts over each time. The logic is
+    `OptiScaler/misc/WrongGpuFrameGenTime.h`, tested by `wronggpu-edition-tests/frame_gen_time_test.cpp`.
 
 Nothing else is changed. WrongGPU itself is a separate program; it is not part of this repository.

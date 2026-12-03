@@ -5,6 +5,7 @@
 
 #include "../../plugin_sdk/optiscaler_plugin.h"
 #include "../misc/WrongGpuOverlayLayer.h"
+#include "../misc/WrongGpuFrameGenTime.h"
 
 #include <imgui/imgui.h>
 
@@ -35,6 +36,9 @@ class PluginApi
     using FrameGenerationReport = ExternalFrameGenerationReport;
 
     static FrameGenerationReport ReportedFrameGeneration();
+    // Plugin interface 9: the FG owner's GPU time per game frame (ReportFrameGenerationTime): hidden without an
+    // external FG owner, "n/a" while it does not generate or has no fresh report
+    static WrongGpuFrameGenTime::Shown ReportedFrameGenerationTime();
     static ExternalFrameGenerationActivity ExternalFrameGeneration();
     static bool HasExternalFrameGeneration();
     // Plugin interface 7: whether the overlay layer (menu, sidebar, FPS overlay) is visible to the player; the menu

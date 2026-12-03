@@ -234,6 +234,8 @@ template <typename T, size_t N> struct RingBuffer
 const int plotWidth = 360;
 static RingBuffer<float, plotWidth> gFrameTimes;
 static RingBuffer<float, plotWidth> gUpscalerTimes;
+// WrongGPU edition, plugin interface 9: the average of the Frame Gen Time readout (WrongGpuFrameGenTime.h)
+static WrongGpuFrameGenTime::Average gFrameGenTimeAverage;
 
 // FPS overlay fonts offered in the menu, from the Windows fonts folder
 static const std::pair<const char*, const char*> overlayFonts[] = {
@@ -300,16 +302,18 @@ enum OverlayRow : int
     OverlayRow_FrameTimeGraph,
     OverlayRow_UpscalerTime,
     OverlayRow_UpscalerTimeGraph,
+    OverlayRow_FrameGenTime, // WrongGPU edition, plugin interface 9
     OverlayRow_LowLatency,
     OverlayRow_COUNT,
 };
 
 static const char* overlayRowKeys[] = { "fps",      "upscale",       "frametime", "frametimegraph",
-                                        "upscaler", "upscalergraph", "lowlatency" };
+                                        "upscaler", "upscalergraph", "framegen",  "lowlatency" };
 static const char* overlayRowNames[] = {
-    "FPS",           "Upscale Ratio",       "Frame Time",         "Frame Time Graph",
-    "Upscaler Time", "Upscaler Time Graph", "Low Latency Timings"
+    "FPS",           "Upscale Ratio",       "Frame Time",     "Frame Time Graph",
+    "Upscaler Time", "Upscaler Time Graph", "Frame Gen Time", "Low Latency Timings"
 };
+static_assert(std::size(overlayRowKeys) == OverlayRow_COUNT && std::size(overlayRowNames) == OverlayRow_COUNT);
 static const char* overlayRowTips[] = {
     "The FPS, the frame generation and the upscaler, FPS Row below sets what's shown",
     "Render -> output resolution and upscale ratio, while upscaling",
@@ -317,6 +321,8 @@ static const char* overlayRowTips[] = {
     "The frame times of the last frames",
     "The upscaler's last time and the average",
     "The upscaler's times of the last frames",
+    "The GPU time of a frame generation plugin's work per game frame (all the generated images of that frame) and "
+    "the average, n/a while it does not generate",
     "Timings of the frame from the low latency markers, while there are any",
 };
 
@@ -337,7 +343,8 @@ static std::vector<OverlayRowEntry> OverlayRows(FpsOverlay type)
         // The lowest type that shows the row, each type shows more than the one before
         static constexpr FpsOverlay shownFrom[] = {
             FpsOverlay_JustFPS, FpsOverlay_Simple,    FpsOverlay_Detailed,         FpsOverlay_DetailedGraph,
-            FpsOverlay_Full,    FpsOverlay_FullGraph, FpsOverlay_LowLatencyTimings
+            FpsOverlay_Full,    FpsOverlay_FullGraph, FpsOverlay_Full,
+            FpsOverlay_LowLatencyTimings
         };
         static_assert(std::size(shownFrom) == OverlayRow_COUNT);
 
@@ -2390,6 +2397,8 @@ struct MenuCommon::RenderMenuContext
     // Current Vulkan FG output rate, kept separate from the long-term history.
     double fgOutputFrameTimeMs = 0.0;
     PluginApi::FrameGenerationReport pluginFrameGen;
+    // WrongGPU edition, plugin interface 9: the Frame Gen Time readout (UpdateFrameTimeAverages)
+    WrongGpuFrameGenTime::Shown frameGenTime;
     float menuResScale = 1.0f;
     float fpsScale = 1.0f;
     float averageFrameTime = 0.0f;
@@ -2888,6 +2897,13 @@ void MenuCommon::UpdateFrameTimeAverages(RenderMenuContext& ctx)
 
         averageFrameTime = gFrameTimes.Average();
         averageUpscalerFT = gUpscalerTimes.Average();
+
+        // WrongGPU edition, plugin interface 9: once per overlay frame; the average starts over at every "n/a"
+        ctx.frameGenTime = PluginApi::ReportedFrameGenerationTime();
+        if (ctx.frameGenTime.state == WrongGpuFrameGenTime::State::Available)
+            gFrameGenTimeAverage.Push(ctx.frameGenTime.gpuMs);
+        else
+            gFrameGenTimeAverage.Reset();
     }
 }
 
@@ -3308,6 +3324,19 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
                     .Value("upscalerTimeAverage", StrFmt("%.2f ms", shown.averageUpscalerTime));
 
             rows[OverlayRow_UpscalerTimeGraph] = graphRow("##UpscalerFrameTimeGraph", &gUpscalerTimes, 20.0f);
+
+            // WrongGPU edition, plugin interface 9: the FG owner's GPU time per game frame, "n/a" while it has none
+            if (ctx.frameGenTime.state != WrongGpuFrameGenTime::State::Hidden)
+            {
+                rows[OverlayRow_FrameGenTime] =
+                    OverlayLine()
+                        .Label(L("Frame Gen Time: ", "FG "))
+                        .Value("frameGenTime", WrongGpuFrameGenTime::ValueText(ctx.frameGenTime));
+
+                if (const auto average = WrongGpuFrameGenTime::AverageText(ctx.frameGenTime, gFrameGenTimeAverage);
+                    averages && !average.empty())
+                    rows[OverlayRow_FrameGenTime]->Label(L(", Avg: ", " Avg ")).Value("frameGenTimeAverage", average);
+            }
 
             if (gotData && (timingData.timeRange.has_value() || timingData.notMeasured))
             {
@@ -9788,8 +9817,12 @@ static float FooterHeight()
 {
     const auto& style = ImGui::GetStyle();
 
+    // WrongGPU edition, plugin interface 9: the Frame Gen Time line under the upscaler graph while a plugin owns FG
+    const float frameGenLine =
+        PluginApi::HasExternalFrameGeneration() ? ImGui::GetTextLineHeight() + style.ItemSpacing.y : 0.0f;
+
     return 1.0f + style.ItemSpacing.y * 5.0f + ImGui::GetTextLineHeight() + FooterPlotHeight() +
-           ImGui::GetFrameHeight();
+           ImGui::GetFrameHeight() + frameGenLine;
 }
 
 // CUSTOM TAB -----------------------------
@@ -10447,11 +10480,22 @@ void MenuCommon::RenderMainMenuFooter(RenderMenuContext& ctx)
     ImGui::SetCursorPosY(startPos.y);
     ImGui::Indent(graphWidth + spacing);
     RenderUpscalerTimeGraph(ctx);
+
+    // WrongGPU edition, plugin interface 9: the FG owner's GPU time per game frame, under the upscaler's
+    if (const auto line = WrongGpuFrameGenTime::MenuLine(ctx.frameGenTime, gFrameGenTimeAverage); !line.empty())
+    {
+        ImGui::TextUnformatted(line.c_str());
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("GPU time of the frame generation plugin's work per game frame: all the generated images "
+                              "of that frame and their copies for the screen, from GPU timestamps, summed over its "
+                              "GPU queues. n/a while it does not generate.");
+    }
+    const float rightEndY = ImGui::GetCursorPosY();
     ImGui::Unindent(graphWidth + spacing);
 
     ImGui::PopItemWidth();
 
-    ImGui::SetCursorPosY(endY);
+    ImGui::SetCursorPosY(std::max(endY, rightEndY));
 
     RenderMainMenuBottomBar(ctx);
 }

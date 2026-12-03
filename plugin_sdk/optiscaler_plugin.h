@@ -42,7 +42,7 @@ extern "C"
 {
 #endif
 
-#define OPTI_PLUGIN_API_VERSION 8
+#define OPTI_PLUGIN_API_VERSION 9
 
     // Handle of the calling plugin, given to OptiPluginInit
     typedef struct OptiPlugin OptiPlugin;
@@ -374,6 +374,16 @@ extern "C"
         // then it is recreated); false: only the stored entry changes, so the box shows what runs (no call, no
         // recreate). False when the entry is not listed or the upscaler refused the pick.
         bool (*SelectUpscalerEntry)(OptiPlugin* plugin, const char* name, bool playerPick);
+
+        // Version 9 -------------------------------------------------------------------------------------------
+
+        // The GPU time the FG owner's frame generation took per game frame, in ms: every timed piece of its GPU work
+        // for one game frame (all the generated images of that frame and the copies that prepare them for the
+        // screen), measured with GPU timestamps and summed over the queues it ran on. generatedImages: generated
+        // images per game frame (0 if unknown). Shown as "Frame Gen Time" in the FPS overlay and the menu while the
+        // plugin's FG generates. 0 (or a report older than 500 ms, or a plugin that never calls this) shows "n/a".
+        // Only the plugin that owns the FG output; any thread; at most a few times per second is enough.
+        void (*ReportFrameGenerationTime)(OptiPlugin* plugin, float gpuTimeMs, uint32_t generatedImages);
 
     } OptiPluginApi;
 

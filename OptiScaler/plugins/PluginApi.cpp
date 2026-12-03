@@ -75,6 +75,10 @@ struct ReportedUpscalerState
 ReportedUpscalerState _reported;
 std::mutex _reportedMutex;
 
+// Plugin interface 9: the FG owner's GPU time per game frame (ReportFrameGenerationTime)
+WrongGpuFrameGenTime::Report _frameGenTime;
+std::mutex _frameGenTimeMutex;
+
 // Streamline functions plugins handle themselves (RegisterStreamlineRoutes)
 struct StreamlineRoute
 {
@@ -356,6 +360,15 @@ void Api_ReportOverlayVisibility(OptiPlugin* plugin, uint32_t visibility, const 
             break;
         }
     }
+}
+
+void Api_ReportFrameGenerationTime(OptiPlugin* plugin, float gpuTimeMs, uint32_t generatedImages)
+{
+    if (plugin == nullptr || !_frameGenState.IsOwner(plugin))
+        return;
+
+    std::lock_guard<std::mutex> lock(_frameGenTimeMutex);
+    _frameGenTime = WrongGpuFrameGenTime::Report::Make(gpuTimeMs, generatedImages, GetTickCount64());
 }
 
 void Api_ReportUpscaler(OptiPlugin* plugin, const char* name, float gpuTimeMs)
@@ -1053,6 +1066,8 @@ const OptiPluginApi _api = {
     .Step = Api_Step,
     .UpscalerEntry = Api_UpscalerEntry,
     .SelectUpscalerEntry = Api_SelectUpscalerEntry,
+
+    .ReportFrameGenerationTime = Api_ReportFrameGenerationTime,
 };
 
 // Runs one tab or card callback with the widget state set up, a crash in it disables that entry
@@ -1369,6 +1384,14 @@ void PluginApi::DrawFrameGenSections(float menuScale, ImVec4 (*colorMap)(const I
         ImGui::Spacing();
         DrawEntry(*section, menuScale, colorMap, false);
     }
+}
+
+WrongGpuFrameGenTime::Shown PluginApi::ReportedFrameGenerationTime()
+{
+    const bool owner = _frameGenState.HasOwner();
+    const bool generating = owner && _frameGenState.Snapshot(GetTickCount64()).generating;
+    std::lock_guard<std::mutex> lock(_frameGenTimeMutex);
+    return WrongGpuFrameGenTime::Evaluate(owner, generating, _frameGenTime, GetTickCount64());
 }
 
 bool PluginApi::ReportedUpscaler(std::string* name, float* gpuTimeMs)
