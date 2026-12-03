@@ -5,6 +5,7 @@
 #include <low_latency/low_latency_tech/low_latency_tech.h>
 #include <Config.h>
 #include <plugins/ExternalFrameGeneration.h>
+#include <misc/WrongGpuLatencyReports.h>
 
 enum class InputMarkerMode
 {
@@ -85,6 +86,12 @@ class InputCommon
     inline static std::atomic_uint64_t xefg_frame_id = 0;
     // Time the output's last sleep took, for XeFG's Dynamic MFG (the frame time it doesn't need)
     inline static std::atomic<double> last_sleep_ms = 0.0;
+    // Which input fills frame_reports for the overlay's timings, and whether a plugin's frame generation generates
+    inline static wronggpu_edition::LatencyReports<static_cast<size_t>(LowLatencyInput::_)> latency_reports {};
+    inline static std::atomic_bool external_fg_generating = false;
+
+    // The overlay's reports: the marker of an input that isn't the active one only fills them while it's their source
+    static void report_marker(const InputContext& inputContext, const MarkerParams& marker_params, bool active);
 
     static void mark_frame_generation(LowLatencyInput input)
     {

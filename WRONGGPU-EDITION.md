@@ -114,4 +114,17 @@ This branch is OptiScaler with a few changes for the WrongGPU upscaler. It is bu
     `wronggpu-edition-tests/home_page_test.cpp`. Fields were only appended to the table (version 7's 41 fields keep
     their offsets).
 
+11. **The low latency timings stay when the low latency input changes to AntiLag 2.** The FPS overlay's "Low
+    latency timings" row needs reports with frame ids. AntiLag 2 has none, so the row vanished once AntiLag 2 became
+    the input (chosen in the menu, or by the Auto input when the game reports its frame generation through it), even
+    while the game kept sending its Reflex markers. Now the reports come from the active input when it sends frame ids,
+    otherwise from the first input that does (Reflex, XeLL, UE, OptiScaler's Streamline), and only when none does from
+    AntiLag 2 itself, under frame ids counted from its simulation start markers (once it sends present start markers,
+    with frame generation). The reports start over only when that source changes, not with every input switch
+    (`Low latency timings from: <input>` in the log). A report needs two of the game's markers to show a frame (a
+    simulation start alone showed 0.1 ms). While a plugin's frame generation generates (WrongGPU's), the Auto input no
+    longer takes AntiLag 2 for the frame generation the game reports through it: the plugin's frames are the ones
+    shown and its AntiLag 2 pacing is paused (item 7). The logic is `OptiScaler/misc/WrongGpuLatencyReports.h`, tested
+    by `wronggpu-edition-tests/latency_reports_test.cpp`.
+
 Nothing else is changed. WrongGPU itself is a separate program; it is not part of this repository.

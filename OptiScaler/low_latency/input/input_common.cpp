@@ -41,6 +41,15 @@ static bool marker_supported(InputMarkerMode mode, MarkerType type)
     }
 }
 
+// WrongGpuLatencyReports.h names these by number
+static_assert(wronggpu_edition::kInputAntiLag2 == static_cast<uint32_t>(LowLatencyInput::AntiLag2));
+static_assert(wronggpu_edition::kInputReflex == static_cast<uint32_t>(LowLatencyInput::Reflex));
+static_assert(wronggpu_edition::kInputXeLL == static_cast<uint32_t>(LowLatencyInput::XeLL));
+static_assert(wronggpu_edition::kInputUeLowLatency == static_cast<uint32_t>(LowLatencyInput::UeLowLatency));
+static_assert(wronggpu_edition::kInputOptiScaler == static_cast<uint32_t>(LowLatencyInput::OptiScaler));
+static_assert(wronggpu_edition::kSimulationStart == static_cast<size_t>(MarkerType::SIMULATION_START));
+static_assert(wronggpu_edition::kPresentStart == static_cast<size_t>(MarkerType::PRESENT_START));
+
 // private
 bool InputCommon::deinit_current_tech()
 {
@@ -304,9 +313,14 @@ LowLatencyInput InputCommon::default_input()
         return LowLatencyInput::XeLL;
     }
 
-    // The game's FSR-FG only reports its generated frames through AntiLag 2
-    if (avaliableInputs[LowLatencyInput::AntiLag2] && reports_frame_generation(LowLatencyInput::AntiLag2))
+    // The game's FSR-FG only reports its generated frames through AntiLag 2. Not while a plugin's frame generation
+    // generates, its frames are the ones shown (wronggpu_edition::AutoTakesFrameGenerationAntiLag2).
+    if (wronggpu_edition::AutoTakesFrameGenerationAntiLag2(avaliableInputs[LowLatencyInput::AntiLag2],
+                                                           reports_frame_generation(LowLatencyInput::AntiLag2),
+                                                           external_fg_generating))
+    {
         return LowLatencyInput::AntiLag2;
+    }
 
     if (avaliableInputs[LowLatencyInput::Reflex])
         return LowLatencyInput::Reflex;
@@ -436,9 +450,8 @@ bool InputCommon::update_low_latency_tech(IUnknown* pDevice, API api, std::optio
         activeInput = desiredInput;
         LOG_INFO("Low latency input: {}", magic_enum::enum_name(activeInput));
 
-        // The previous input's frame reports would stay in the overlay, its frame ids don't continue
-        std::memset(frame_reports, 0, sizeof(frame_reports));
-
+        // The overlay's reports start over when their source changes (report_marker), not with every input switch:
+        // the game's Reflex markers keep filling them after a switch to AntiLag 2
         for (auto& id : last_marker_frame_ids)
             id = 0;
 
@@ -604,6 +617,36 @@ void InputCommon::add_marker_to_report(const MarkerParams& marker_params)
     }
 }
 
+void InputCommon::report_marker(const InputContext& inputContext, const MarkerParams& marker_params, bool active)
+{
+    wronggpu_edition::LatencyMarker marker {};
+    marker.input = static_cast<uint32_t>(inputContext.caller);
+    marker.active = active;
+    marker.localContext = inputContext.localContext;
+    marker.noFrameId = inputContext.noFrameId;
+    marker.typeSupported = marker_supported(inputContext.markerMode, marker_params.marker_type);
+    marker.sendsPresentStart = marker_supported(inputContext.markerMode, MarkerType::PRESENT_START);
+    marker.type = static_cast<size_t>(marker_params.marker_type);
+    marker.frameId = marker_params.frame_id;
+
+    const auto step = latency_reports.Take(marker, static_cast<uint32_t>(activeInput), present_count);
+
+    if (step.clearReports)
+    {
+        std::memset(frame_reports, 0, sizeof(frame_reports));
+        LOG_INFO("Low latency timings from: {}{}",
+                 magic_enum::enum_name(static_cast<LowLatencyInput>(step.source.input)),
+                 step.source.countedIds ? " (frame ids counted by OptiScaler)" : "");
+    }
+
+    if (step.report)
+    {
+        MarkerParams reported = marker_params;
+        reported.frame_id = step.frameId;
+        add_marker_to_report(reported);
+    }
+}
+
 // public
 InputResult InputCommon::set_low_latency_tech(IUnknown* pDevice, LowLatencyMode mode)
 {
@@ -644,10 +687,17 @@ InputResult InputCommon::set_marker(const InputContext& inputContext, IUnknown* 
         return InputResult::LowLatencyUpdateFail;
 
     if (inputContext.caller != activeInput)
+    {
+        report_marker(inputContext, marker_params, false);
         return InputResult::UsingDifferentInput;
+    }
 
     if (!marker_supported(inputContext.markerMode, marker_params.marker_type))
         return InputResult::InputNotSupported;
+
+    // Before the output's repeated marker check: the reports have their own, AntiLag 2's present start markers repeat
+    // their pseudo frame id while its frame types don't come and still end a frame in the reports
+    report_marker(inputContext, marker_params, true);
 
     // Some games send a frame's marker twice (The Witcher 3 ends its render submit again after present), the first
     // one is the right one. Frame id 0 is what inputs without frame ids send.
@@ -663,14 +713,8 @@ InputResult InputCommon::set_marker(const InputContext& inputContext, IUnknown* 
     if (marker_params.marker_type == MarkerType::PRESENT_START)
         last_present_start_frame_id = marker_params.frame_id;
 
-    // Without frame ids there's nothing to report, the overlay's timings need them
-    if (!inputContext.noFrameId)
-    {
-        if (marker_params.marker_type == MarkerType::SIMULATION_START)
-            State::Instance().reflexFrameId = marker_params.frame_id;
-
-        add_marker_to_report(marker_params);
-    }
+    if (!inputContext.noFrameId && marker_params.marker_type == MarkerType::SIMULATION_START)
+        State::Instance().reflexFrameId = marker_params.frame_id;
 
     if (!toOutput)
         return InputResult::Ok;
@@ -1035,8 +1079,12 @@ bool InputCommon::get_timing_data(TimingData& timingDataOut)
                 end = time;
         }
 
-        // No reports (an input without frame ids, or one that just changed) or just one marker
-        if (end <= start)
+        // No reports (an input without frame ids, or one that just changed) or just one marker. The driver, OS queue
+        // and GPU times are filled in with every marker, a report of one marker alone would show a 0.1 ms frame.
+        if (end <= start ||
+            !wronggpu_edition::ReportHasFrame(frameReport.simStartTime, frameReport.simEndTime,
+                                              frameReport.renderSubmitStartTime, frameReport.renderSubmitEndTime,
+                                              frameReport.presentStartTime, frameReport.presentEndTime))
         {
             timingDataOut = {};
             return false;
@@ -1361,6 +1409,7 @@ void InputCommon::update(ExternalFrameGenerationActivity externalFg)
     auto current_tech = currently_active_tech.load();
     bool active = false;
     ++present_count;
+    external_fg_generating = externalFg.generating;
 
     // The FPS limit, or XeFG's Dynamic MFG target while it runs as a cap
     auto fpsLimit = FrameLimit::targetFps();
