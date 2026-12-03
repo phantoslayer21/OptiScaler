@@ -118,13 +118,19 @@ This branch is OptiScaler with a few changes for the WrongGPU upscaler. It is bu
     latency timings" row needs reports with frame ids. AntiLag 2 has none, so the row vanished once AntiLag 2 became
     the input (chosen in the menu, or by the Auto input when the game reports its frame generation through it), even
     while the game kept sending its Reflex markers. Now the reports come from the active input when it sends frame ids,
-    otherwise from the first input that does (Reflex, XeLL, UE, OptiScaler's Streamline), and only when none does from
-    AntiLag 2 itself, under frame ids counted from its simulation start markers (once it sends present start markers,
-    with frame generation). The reports start over only when that source changes, not with every input switch
-    (`Low latency timings from: <input>` in the log). A report needs two of the game's markers to show a frame (a
-    simulation start alone showed 0.1 ms). While a plugin's frame generation generates (WrongGPU's), the Auto input no
-    longer takes AntiLag 2 for the frame generation the game reports through it: the plugin's frames are the ones
-    shown and its AntiLag 2 pacing is paused (item 7). The logic is `OptiScaler/misc/WrongGpuLatencyReports.h`, tested
-    by `wronggpu-edition-tests/latency_reports_test.cpp`.
+    otherwise from the first input that does (Reflex, XeLL, UE, OptiScaler's Streamline). They start over only when
+    that source changes or the game's frame ids start over (a load), not with every input switch
+    (`Low latency timings from: <input>` in the log). An input with frame ids that goes quiet (Reflex in a menu) stays
+    the source. When AntiLag 2 is the input and no other input sends frame ids, the row reads "Low latency timings:
+    not measured (AntiLag 2)" instead of a time: its sleep and end of rendering calls carry no frame ids, and a game
+    that sleeps for the next frame before it ends rendering this one would pair them into a plausible but wrong
+    "whole frame", so no number is shown. A report needs two of the game's markers to show a frame (a simulation
+    start alone showed 0.1 ms). With AntiLag 2 the input and the game's Reflex markers still coming, the game's own
+    Reflex GetLatency call now gets those Reflex reports instead of NotEnoughReports. While a plugin's frame generation
+    generates (WrongGPU's), and for 120 presents after it last did, the Auto input doesn't take AntiLag 2 for the
+    frame generation the game reports through it: the plugin's frames are the ones shown and its AntiLag 2 pacing is
+    paused (item 7), and a short drop in the plugin's report doesn't make the input flap. The logic (input choice,
+    report mapping, the report the row shows) is `OptiScaler/misc/WrongGpuLatencyReports.h`, tested by
+    `wronggpu-edition-tests/latency_reports_test.cpp`.
 
 Nothing else is changed. WrongGPU itself is a separate program; it is not part of this repository.

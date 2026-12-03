@@ -48,6 +48,8 @@ struct TimingData
     std::optional<TimingEntry> driver;
     std::optional<TimingEntry> osRenderQueue;
     std::optional<TimingEntry> gpuRender;
+    // The active input has no frame ids (AntiLag 2) and no other input sends them: the row says so, no times
+    bool notMeasured = false;
 };
 
 class InputCommon
@@ -64,6 +66,8 @@ class InputCommon
     inline static std::atomic<LowLatencyMode> xefg_started_output = LowLatencyMode::None;
     static LowLatencyMode xefg_output(LowLatencyMode configured);
 
+    // Written by the game's marker threads and read by the overlay and GetLatency without a lock, as upstream. A torn
+    // report shows one odd reading for half a second at most.
     inline static FrameReport frame_reports[FRAME_REPORTS_BUFFER_SIZE] {};
     inline static std::array<std::atomic_uint64_t, 6> last_marker_frame_ids {}; // Simulation start to present end
     inline static LowLatencyMode failed_output = LowLatencyMode::None;
@@ -88,7 +92,7 @@ class InputCommon
     inline static std::atomic<double> last_sleep_ms = 0.0;
     // Which input fills frame_reports for the overlay's timings, and whether a plugin's frame generation generates
     inline static wronggpu_edition::LatencyReports<static_cast<size_t>(LowLatencyInput::_)> latency_reports {};
-    inline static std::atomic_bool external_fg_generating = false;
+    inline static wronggpu_edition::ExternalFrameGenerationHold external_fg_hold {};
 
     // The overlay's reports: the marker of an input that isn't the active one only fills them while it's their source
     static void report_marker(const InputContext& inputContext, const MarkerParams& marker_params, bool active);

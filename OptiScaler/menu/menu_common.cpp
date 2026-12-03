@@ -3295,7 +3295,7 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
 
             rows[OverlayRow_UpscalerTimeGraph] = graphRow("##UpscalerFrameTimeGraph", &gUpscalerTimes, 20.0f);
 
-            if (gotData && timingData.timeRange.has_value())
+            if (gotData && (timingData.timeRange.has_value() || timingData.notMeasured))
             {
                 rows[OverlayRow_LowLatency] = OverlayLine();
                 rows[OverlayRow_LowLatency]->lowLatency = true;
@@ -3516,6 +3516,17 @@ void MenuCommon::RenderPerformanceOverlay(RenderMenuContext& ctx)
             {
                 ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, itemSpacing);
                 ImGui::BeginGroup();
+
+                // WrongGPU edition: AntiLag 2 alone has no frame ids, its calls can't be paired into frames
+                if (timingData.notMeasured || !timingData.timeRange.has_value())
+                {
+                    OverlayLine notMeasured;
+                    notMeasured.Label("Low latency timings: ").Value("lowLatencyFrame", "not measured (AntiLag 2)");
+                    drawLine(notMeasured);
+                    ImGui::EndGroup();
+                    ImGui::PopStyleVar();
+                    return;
+                }
 
                 ImDrawList* drawList = ImGui::GetWindowDrawList();
                 constexpr float offsetForText = 155;

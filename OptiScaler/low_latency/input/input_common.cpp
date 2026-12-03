@@ -48,7 +48,12 @@ static_assert(wronggpu_edition::kInputXeLL == static_cast<uint32_t>(LowLatencyIn
 static_assert(wronggpu_edition::kInputUeLowLatency == static_cast<uint32_t>(LowLatencyInput::UeLowLatency));
 static_assert(wronggpu_edition::kInputOptiScaler == static_cast<uint32_t>(LowLatencyInput::OptiScaler));
 static_assert(wronggpu_edition::kSimulationStart == static_cast<size_t>(MarkerType::SIMULATION_START));
+static_assert(wronggpu_edition::kSimulationEnd == static_cast<size_t>(MarkerType::SIMULATION_END));
+static_assert(wronggpu_edition::kRenderSubmitStart == static_cast<size_t>(MarkerType::RENDERSUBMIT_START));
+static_assert(wronggpu_edition::kRenderSubmitEnd == static_cast<size_t>(MarkerType::RENDERSUBMIT_END));
 static_assert(wronggpu_edition::kPresentStart == static_cast<size_t>(MarkerType::PRESENT_START));
+static_assert(wronggpu_edition::kPresentEnd == static_cast<size_t>(MarkerType::PRESENT_END));
+static_assert(wronggpu_edition::kInputSample == static_cast<size_t>(MarkerType::INPUT_SAMPLE));
 
 // private
 bool InputCommon::deinit_current_tech()
@@ -317,7 +322,7 @@ LowLatencyInput InputCommon::default_input()
     // generates, its frames are the ones shown (wronggpu_edition::AutoTakesFrameGenerationAntiLag2).
     if (wronggpu_edition::AutoTakesFrameGenerationAntiLag2(avaliableInputs[LowLatencyInput::AntiLag2],
                                                            reports_frame_generation(LowLatencyInput::AntiLag2),
-                                                           external_fg_generating))
+                                                           external_fg_hold.Holds(present_count)))
     {
         return LowLatencyInput::AntiLag2;
     }
@@ -568,53 +573,10 @@ bool InputCommon::update_low_latency_tech(IUnknown* pDevice, API api, std::optio
 
 void InputCommon::add_marker_to_report(const MarkerParams& marker_params)
 {
-    auto current_timestamp = Util::GetTimestamp() / 1000;
-    static auto last_sim_start = current_timestamp;
-    static auto _2nd_last_sim_start = current_timestamp;
-    auto current_report = &frame_reports[marker_params.frame_id % FRAME_REPORTS_BUFFER_SIZE];
-
-    if (current_report->frameID != marker_params.frame_id)
-    {
-        *current_report = FrameReport {};
-    }
-
-    current_report->frameID = marker_params.frame_id;
-    current_report->gpuFrameTimeUs = (uint32_t) (last_sim_start - _2nd_last_sim_start);
-    current_report->gpuActiveRenderTimeUs = 100;
-    current_report->driverStartTime = current_timestamp;
-    current_report->driverEndTime = current_timestamp + 100;
-    current_report->gpuRenderStartTime = current_timestamp;
-    current_report->gpuRenderEndTime = current_timestamp + 100;
-    current_report->osRenderQueueStartTime = current_timestamp;
-    current_report->osRenderQueueEndTime = current_timestamp + 100;
-    switch (marker_params.marker_type)
-    {
-    case MarkerType::SIMULATION_START:
-        _2nd_last_sim_start = last_sim_start;
-        last_sim_start = Util::GetTimestamp() / 1000;
-        current_report->simStartTime = last_sim_start;
-        break;
-    case MarkerType::SIMULATION_END:
-        current_report->simEndTime = Util::GetTimestamp() / 1000;
-        break;
-    case MarkerType::RENDERSUBMIT_START:
-        current_report->renderSubmitStartTime = Util::GetTimestamp() / 1000;
-        break;
-    case MarkerType::RENDERSUBMIT_END:
-        current_report->renderSubmitEndTime = Util::GetTimestamp() / 1000;
-        break;
-    case MarkerType::PRESENT_START:
-        current_report->presentStartTime = Util::GetTimestamp() / 1000;
-        break;
-    case MarkerType::PRESENT_END:
-        current_report->presentEndTime = Util::GetTimestamp() / 1000;
-        break;
-    case MarkerType::INPUT_SAMPLE:
-        current_report->inputSampleTime = Util::GetTimestamp() / 1000;
-        break;
-    default:
-        break;
-    }
+    static wronggpu_edition::ReportClock clock {};
+    wronggpu_edition::ApplyMarker(frame_reports[marker_params.frame_id % FRAME_REPORTS_BUFFER_SIZE],
+                                  marker_params.frame_id, static_cast<size_t>(marker_params.marker_type),
+                                  Util::GetTimestamp() / 1000, clock);
 }
 
 void InputCommon::report_marker(const InputContext& inputContext, const MarkerParams& marker_params, bool active)
@@ -625,7 +587,6 @@ void InputCommon::report_marker(const InputContext& inputContext, const MarkerPa
     marker.localContext = inputContext.localContext;
     marker.noFrameId = inputContext.noFrameId;
     marker.typeSupported = marker_supported(inputContext.markerMode, marker_params.marker_type);
-    marker.sendsPresentStart = marker_supported(inputContext.markerMode, MarkerType::PRESENT_START);
     marker.type = static_cast<size_t>(marker_params.marker_type);
     marker.frameId = marker_params.frame_id;
 
@@ -636,7 +597,7 @@ void InputCommon::report_marker(const InputContext& inputContext, const MarkerPa
         std::memset(frame_reports, 0, sizeof(frame_reports));
         LOG_INFO("Low latency timings from: {}{}",
                  magic_enum::enum_name(static_cast<LowLatencyInput>(step.source.input)),
-                 step.source.countedIds ? " (frame ids counted by OptiScaler)" : "");
+                 step.source.noFrameIds ? " (no frame ids, not measured)" : "");
     }
 
     if (step.report)
@@ -1046,49 +1007,26 @@ bool InputCommon::get_timing_data(TimingData& timingDataOut)
     //    return processFrameReport(results->frameReport[63]);
     //}
 
+    // AntiLag 2 alone: its sleep and end of rendering calls can't be paired into frames
+    if (latency_reports.Source().noFrameIds)
     {
-        size_t maxIdx = 0;
-        uint64_t maxID = frame_reports[0].frameID;
-        for (size_t i = 1; i < FRAME_REPORTS_BUFFER_SIZE; i++)
-        {
-            if (frame_reports[i].frameID > maxID)
-            {
-                maxID = frame_reports[i].frameID;
-                maxIdx = i;
-            }
-        }
+        timingDataOut = {};
+        timingDataOut.notMeasured = true;
+        return true;
+    }
 
-        auto highestValidId = (NVAPI_BUFFER_SIZE + maxIdx) % FRAME_REPORTS_BUFFER_SIZE;
-        auto& frameReport = frame_reports[highestValidId]; // grab last one
+    {
+        wronggpu_edition::ReportRange range {};
 
-        uint64_t start = UINT64_MAX;
-        uint64_t end = 0;
-
-        // Please don't look, just thought it would be least work
-        auto pTimes = (const uint64_t*) &frameReport.simStartTime;
-        for (auto i = 0; i < 11; i++)
-        {
-            auto& time = pTimes[i];
-            if (time == 0)
-                continue;
-
-            if (time < start)
-                start = time;
-
-            if (time > end)
-                end = time;
-        }
-
-        // No reports (an input without frame ids, or one that just changed) or just one marker. The driver, OS queue
-        // and GPU times are filled in with every marker, a report of one marker alone would show a 0.1 ms frame.
-        if (end <= start ||
-            !wronggpu_edition::ReportHasFrame(frameReport.simStartTime, frameReport.simEndTime,
-                                              frameReport.renderSubmitStartTime, frameReport.renderSubmitEndTime,
-                                              frameReport.presentStartTime, frameReport.presentEndTime))
+        if (!wronggpu_edition::LatestReportRange(frame_reports, NVAPI_BUFFER_SIZE, range))
         {
             timingDataOut = {};
             return false;
         }
+
+        const auto& frameReport = frame_reports[range.index];
+        const auto start = range.start;
+        const auto end = range.end;
 
         double rangeNs = static_cast<double>(end - start);
 
@@ -1409,7 +1347,7 @@ void InputCommon::update(ExternalFrameGenerationActivity externalFg)
     auto current_tech = currently_active_tech.load();
     bool active = false;
     ++present_count;
-    external_fg_generating = externalFg.generating;
+    external_fg_hold.Update(externalFg.generating, present_count);
 
     // The FPS limit, or XeFG's Dynamic MFG target while it runs as a cap
     auto fpsLimit = FrameLimit::targetFps();
