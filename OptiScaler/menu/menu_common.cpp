@@ -12,6 +12,7 @@
 #include <proxies/FfxApi_Proxy.h>
 #include <misc/WrongGpuHostEvent.h>
 #include <misc/WrongGpuHomePage.h>
+#include <misc/WrongGpuOverlayReadout.h>
 #include <upscalers/ffx/FFXFeature.h>
 #include <fsr4/FSR4Models.h>
 #include <fsr4/FSR4Presets.h>
@@ -2365,6 +2366,8 @@ void MenuCommon::FGOutputPresent() { fgOutputPresentRate.Present(Util::Milliseco
 
 void MenuCommon::FGOutputPresents(bool presents) { fgOutputPresentRate.SetEnabled(presents); }
 
+void MenuCommon::SetOverlayLayerFrame(bool layerFrame) { _overlayLayerFrame = layerFrame; }
+
 struct VersionCheckStatus
 {
     bool completed = false;
@@ -2443,6 +2446,17 @@ void MenuCommon::UpdateRenderTiming(RenderMenuContext& ctx)
     if (ctx.fgOutputFrameTimeMs > 0.0)
     {
         frameTime = ctx.fgOutputFrameTimeMs;
+        frameRate = 1000.0 / frameTime;
+    }
+
+    // WrongGPU edition: a plugin that shows the images itself (Precise / HWFQ) runs this frame once per game frame
+    // (RenderOverlayLayer); the frame time rows show what reaches the screen, as with Compatible (live check C3c)
+    if (const double shownFrameTime = WrongGpuReadout::ShownFrameTimeMs(
+            frameTime, _overlayLayerFrame, ctx.pluginFrameGen.generating, ctx.pluginFrameGen.displayedFps,
+            ctx.pluginFrameGen.baseFps);
+        shownFrameTime != frameTime && shownFrameTime > 0.0)
+    {
+        frameTime = shownFrameTime;
         frameRate = 1000.0 / frameTime;
     }
 
@@ -10802,7 +10816,9 @@ static void RenderGameInfoRow(State& state, const GpuInformation& primaryGpu)
 {
     // Game name is in the window title
     ScopedCard card;
-    std::string line = StrFmt("%s%s | %s | Input: %s", ApiName(state.api),
+    // WrongGPU edition: with only the plugin's ray reconstruction no OptiScaler upscaler set the API (live check C4)
+    std::string line = StrFmt("%s%s | %s | Input: %s",
+                              ApiName(WrongGpuReadout::HeaderApi(state.api, state.swapchainApi, API::NotSelected)),
                               IdentifyGpu::gameUsesDxvk()          ? " (DXVK)"
                               : IdentifyGpu::gameUsesVkd3dProton() ? " (VKD3D)"
                                                                    : "",

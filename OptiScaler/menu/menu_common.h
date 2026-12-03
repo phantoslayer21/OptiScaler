@@ -131,6 +131,7 @@ class MenuCommon
     inline static bool _isVisible = false;
     inline static bool _isInited = false;
     inline static bool _isUWP = false;
+    inline static bool _overlayLayerFrame = false; // WrongGPU edition: SetOverlayLayerFrame
 
     // mipmap calculations
     inline static bool _showMipmapCalcWindow = false;
@@ -304,4 +305,8 @@ class MenuCommon
     // them.
     static void FGOutputPresent();
     static void FGOutputPresents(bool presents);
+
+    // WrongGPU edition: the next RenderMenu calls draw into a plugin's overlay layer (RenderOverlayLayer, once per game
+    // frame), not onto the swap chain the host presents. Set and cleared around RenderMenu by MenuOverlayDx::RenderLayer.
+    static void SetOverlayLayerFrame(bool layerFrame);
 };

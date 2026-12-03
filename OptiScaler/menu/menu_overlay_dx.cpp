@@ -1009,7 +1009,10 @@ int32_t MenuOverlayDx::RenderLayer(OptiOverlayLayerTarget& target)
     ImGui_ImplDX12_NewFrame();
     MenuCommon::SetBackgroundBlur(ImTextureID_Invalid);
 
-    if (!MenuOverlayBase::RenderMenu())
+    MenuCommon::SetOverlayLayerFrame(true);
+    const bool rendered = MenuOverlayBase::RenderMenu();
+    MenuCommon::SetOverlayLayerFrame(false);
+    if (!rendered)
         return OptiOverlayLayer_Empty;
 
     ImGui::Render();

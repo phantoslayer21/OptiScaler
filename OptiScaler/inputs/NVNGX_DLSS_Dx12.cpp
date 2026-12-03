@@ -17,6 +17,7 @@
 #include <imgui/ImGuiNotify.hpp>
 
 #include <hooks/D3D12_Hooks.h>
+#include <misc/WrongGpuOverlayReadout.h>
 
 #include <dxgi1_4.h>
 #include <shared_mutex>
@@ -1193,6 +1194,24 @@ static NVSDK_NGX_Result TryEvaluateOptiFeature(ID3D12GraphicsCommandList* InCmdL
     }
 
     state.currentFeature = feature;
+
+    // WrongGPU edition: while an external FG plugin owns the FG output, the host's Present runs on the plugin's thread
+    // (or not at all), so it leaves the upscaler's GPU timer alone (edition item 8). Read the timer here, on the game's
+    // thread, before this frame's timer starts (WrongGpuOverlayReadout.h). The detailed times stay with Present: the
+    // menu reads their list on the thread it draws on.
+    // Only an initialised feature has its timers (IFeature_Dx12::Init creates them after InitInternal).
+    if (feature->IsInited() &&
+        WrongGpuReadout::UpscalerTimeReadAtEvaluate(PluginApi::HasExternalFrameGeneration(),
+                                                    state.currentCommandQueue != nullptr))
+    {
+        if (auto upscalerTime = feature->ReadUpscalerTime(state.currentCommandQueue);
+            upscalerTime.has_value() && upscalerTime.value() < 100.0) // filter out possibly wrong high values
+        {
+            std::lock_guard<std::mutex> lock(State::Instance().frameTimeMutex);
+            State::Instance().upscaleTimes.push_back(upscalerTime.value());
+            State::Instance().upscaleTimes.pop_front();
+        }
+    }
 
     // Prepare upscaling inputs
     UpscalerInputsDx12::UpscaleStart(InCmdList, InParameters, feature);

@@ -132,5 +132,17 @@ This branch is OptiScaler with a few changes for the WrongGPU upscaler. It is bu
     paused (item 7), and a short drop in the plugin's report doesn't make the input flap. The logic (input choice,
     report mapping, the report the row shows) is `OptiScaler/misc/WrongGpuLatencyReports.h`, tested by
     `wronggpu-edition-tests/latency_reports_test.cpp`.
+12. **The FPS overlay and the menu read right while a plugin's frame generation owns the FG output.** (a) The
+    upscaler time read 0.00 ms as soon as WrongGPU's FG was loaded (generating, waiting, or turned off in the game):
+    the host's Present leaves the upscaler's GPU timer alone then (item 8), and nothing else read it. The DX12
+    upscaler call now reads it on the game's thread, before that frame's timer starts, while a plugin owns the FG
+    output; Present reads it otherwise, as before (never both). The detailed per-pass times are still read only by
+    Present. (b) The frame time, its average and the graph show what reaches the screen with every presenter. With a
+    plugin that shows the images itself (WrongGPU's HWFQ, through `RenderOverlayLayer`) the overlay runs once per
+    game frame, so they showed the game's frame time there and the screen's with the host's Present; the measured
+    interval is now scaled by the plugin's reported game / shown rates (a game hitch stays visible). The FPS row keeps
+    "shown/game". (c) The menu's header named the API "Unknown" when only the plugin's ray reconstruction ran (no
+    OptiScaler upscaler was created); it now falls back to the swap chain's API, as the FPS overlay does. The logic is
+    `OptiScaler/misc/WrongGpuOverlayReadout.h`, tested by `wronggpu-edition-tests/overlay_readout_test.cpp`.
 
 Nothing else is changed. WrongGPU itself is a separate program; it is not part of this repository.

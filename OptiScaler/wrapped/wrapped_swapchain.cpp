@@ -14,6 +14,7 @@
 
 #include <misc/FrameLimit.h>
 #include <misc/DeferredRelease.h>
+#include <misc/WrongGpuOverlayReadout.h>
 
 #include <d3d11.h>
 #include <d3d12.h>
@@ -391,8 +392,10 @@ static HRESULT LocalPresent(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
     InputCommon::update(externalFg);
 
     // External FG presents on its own queue and thread. Leave the game's upscaler queries alone while an external
-    // plugin owns FG, even across real-only / waiting transitions.
-    if (!PluginApi::HasExternalFrameGeneration() && willPresent && (fg == nullptr || !fg->IsActive() || fg->IsPaused()))
+    // plugin owns FG, even across real-only / waiting transitions: the DX12 Evaluate reads them on the game's thread then
+    // (WrongGpuOverlayReadout.h).
+    if (WrongGpuReadout::UpscalerTimeReadAtPresent(PluginApi::HasExternalFrameGeneration(), willPresent,
+                                                   fg != nullptr && fg->IsActive() && !fg->IsPaused()))
     {
         if (auto currentFeature = State::Instance().currentFeature; currentFeature != nullptr)
         {
