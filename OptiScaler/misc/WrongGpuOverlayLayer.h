@@ -22,13 +22,13 @@ enum class Visibility : uint32_t
 
 // A Shown report counts for this long.
 constexpr uint64_t kShownFreshMs = 250;
-// ... and after that, to keep an open menu, until this many overlay frames of one path ran without a new one. The menu's
-// render tick is an overlay frame on two paths: the plugin's RenderOverlayLayer (layer frames) and OptiScaler's own
-// wrapped Present (host frames); a frame can run both, in either order, and the plugin confirms after its layer frame.
-// A healthy presenter leaves at most 1 frame of each path unconfirmed; a game stall (a model switch, a shader compile)
-// runs no frame at all, so the first frames after it are not missed ones. Each path counts on its own, so a presenter
-// that died while OptiScaler's Present keeps running still closes the menu (host frames), as does one that draws the
-// layer and never confirms it (layer frames). The menu key opens the menu only on a fresh confirmation.
+// ... and after that, to keep an open menu, until this many overlay frames of one path ran without a new one. The
+// menu's render tick is an overlay frame on two paths: the plugin's RenderOverlayLayer (layer frames) and OptiScaler's
+// own wrapped Present (host frames); a frame can run both, in either order, and the plugin confirms after its layer
+// frame. A healthy presenter leaves at most 1 frame of each path unconfirmed; a game stall (a model switch, a shader
+// compile) runs no frame at all, so the first frames after it are not missed ones. Each path counts on its own, so a
+// presenter that died while OptiScaler's Present keeps running still closes the menu (host frames), as does one that
+// draws the layer and never confirms it (layer frames). The menu key opens the menu only on a fresh confirmation.
 constexpr uint32_t kShownMissedFrames = 2;
 // One refusal line per reason, then at most one per this interval.
 constexpr uint64_t kRefusalLogIntervalMs = 5000;

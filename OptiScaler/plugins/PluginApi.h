@@ -43,7 +43,8 @@ class PluginApi
     static bool HasExternalFrameGeneration();
     // Plugin interface 7: whether the overlay layer (menu, sidebar, FPS overlay) is visible to the player; the menu
     // opens and captures input only while it is. Called once per overlay frame (the menu's render tick; layerFrame: it
-    // runs in the plugin's RenderOverlayLayer), which it counts for the Shown confirmation rule. ShouldLogOverlayRefusal rate-limits the refusal line.
+    // runs in the plugin's RenderOverlayLayer), which it counts for the Shown confirmation rule.
+    // ShouldLogOverlayRefusal rate-limits the refusal line.
     static WrongGpuOverlay::Decision OverlayLayerVisibility(bool layerFrame);
     static bool ShouldLogOverlayRefusal(const std::string& reason);
     static void NoteSwapChainCreation();
