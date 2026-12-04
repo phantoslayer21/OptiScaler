@@ -34,8 +34,10 @@ struct Menu
 
     void PressMenuKey() { keyLatched = true; }
 
-    void Tick(const Gate& gate, bool externalOwner, uint64_t now)
+    // One overlay frame, as MenuCommon::RenderMenu runs it through PluginApi::OverlayLayerVisibility.
+    void Tick(Gate& gate, bool externalOwner, uint64_t now)
     {
+        gate.NoteOverlayFrame();
         const Decision d = gate.Evaluate(externalOwner, now);
         const MenuTick t = ApplyMenuTick(visible, keyLatched, d);
         keyLatched = false;
@@ -102,7 +104,7 @@ static void TestV7PluginShownAck()
         menu.Tick(gate, true, t + 1);
     }
     CHECK(menu.visible && menu.closes == 0);
-    // acks stop (the presenter stalled or was destroyed)
+    // acks stop (the presenter stalled or was destroyed; here the frame at 2597 already went unconfirmed)
     menu.Tick(gate, true, 2596 + kShownFreshMs + 1);
     CHECK(!menu.visible && menu.closes == 1 && menu.logLines == 1);
     menu.PressMenuKey();
@@ -117,6 +119,96 @@ static void TestV7PluginShownAck()
     gate.Report(static_cast<uint32_t>(Visibility::HostPresent), nullptr, 3200);
     menu.Tick(gate, true, 9999);
     CHECK(menu.visible);
+}
+
+// WrongGPU's HWFQ order per game frame: the overlay frame (RenderOverlayLayer runs the menu tick), then Shown.
+static void Frame(Gate& gate, Menu& menu, uint64_t now, bool confirm)
+{
+    menu.Tick(gate, true, now);
+    if (confirm)
+        gate.Report(static_cast<uint32_t>(Visibility::Shown), nullptr, now);
+}
+
+static void TestV7StallDuringSwitch()
+{
+    // beta 2 RC4 live L8 (OptiScaler.log:655-658): switching the model fast -> exact stalled present for ~352 ms, so
+    // no overlay frame ran; the first frame after it saw a 352 ms old Shown and closed the open menu mid-switch.
+    Gate gate;
+    Menu menu;
+    gate.Report(static_cast<uint32_t>(Visibility::Shown), nullptr, 1000);
+    menu.PressMenuKey();
+    uint64_t t = 1016;
+    Frame(gate, menu, t, true);
+    CHECK(menu.visible);
+    for (int i = 0; i < 30; ++i)
+        Frame(gate, menu, t += 16, true);
+    CHECK(menu.visible && menu.closes == 0);
+    // the switch: 400 ms with no present and no overlay frame, then the game runs on and the presenter confirms
+    Frame(gate, menu, t += 400, true);
+    CHECK(menu.visible && menu.closes == 0 && menu.logLines == 0);
+    for (int i = 0; i < 10; ++i)
+        Frame(gate, menu, t += 16, true);
+    CHECK(menu.visible && menu.closes == 0);
+    // a longer stall (a shader compile) is the same
+    Frame(gate, menu, t += 2000, true);
+    CHECK(menu.visible && menu.closes == 0 && menu.refusals == 0);
+    // the menu key still closes it
+    menu.PressMenuKey();
+    Frame(gate, menu, t += 16, true);
+    CHECK(!menu.visible && menu.closes == 0);
+
+    // a plugin that confirms before it draws (Shown, then the overlay frame) gets through the same stall
+    Gate g2;
+    Menu m2;
+    g2.Report(static_cast<uint32_t>(Visibility::Shown), nullptr, 1000);
+    m2.PressMenuKey();
+    m2.Tick(g2, true, 1001);
+    for (uint64_t u = 1016; u <= 1500; u += 16)
+    {
+        g2.Report(static_cast<uint32_t>(Visibility::Shown), nullptr, u);
+        m2.Tick(g2, true, u + 1);
+    }
+    g2.Report(static_cast<uint32_t>(Visibility::Shown), nullptr, 1896);
+    m2.Tick(g2, true, 1897);
+    CHECK(m2.visible && m2.closes == 0);
+}
+
+static void TestV7PresentingWithoutConfirm()
+{
+    // The original protection: the presenter keeps presenting (overlay frames run) but no longer confirms that it
+    // shows the layer, so the open menu would be invisible and still hold mouse and keyboard: it closes.
+    Gate gate;
+    Menu menu;
+    gate.Report(static_cast<uint32_t>(Visibility::Shown), nullptr, 1000);
+    menu.PressMenuKey();
+    Frame(gate, menu, 1016, true);
+    CHECK(menu.visible);
+    uint64_t t = 1016, closedAt = 0;
+    for (int i = 0; i < 40 && menu.visible; ++i)
+    {
+        Frame(gate, menu, t += 16, false);
+        if (!menu.visible)
+            closedAt = t;
+    }
+    std::printf("presenting without a confirmation: the menu closed %llu ms after the last one\n",
+                static_cast<unsigned long long>(closedAt - 1016));
+    CHECK(!menu.visible && menu.closes == 1 && menu.logLines == 1);
+    CHECK(closedAt > 1016 + kShownFreshMs && closedAt <= 1016 + kShownFreshMs + 16);
+    menu.PressMenuKey();
+    Frame(gate, menu, t += 16, false);
+    CHECK(!menu.visible && menu.refusals == 1);
+
+    // frames resume after a stall but the presenter no longer confirms: the first frame waits, the next one closes
+    Gate g2;
+    Menu m2;
+    g2.Report(static_cast<uint32_t>(Visibility::Shown), nullptr, 5000);
+    m2.PressMenuKey();
+    Frame(g2, m2, 5016, true);
+    CHECK(m2.visible);
+    Frame(g2, m2, 5416, false);
+    CHECK(m2.visible && m2.closes == 0);
+    Frame(g2, m2, 5432, false);
+    CHECK(!m2.visible && m2.closes == 1);
 }
 
 static void TestV7PluginNeverAcked()
@@ -184,6 +276,8 @@ int main()
     TestNoExternalOwner();
     TestV7PluginHidden();
     TestV7PluginShownAck();
+    TestV7StallDuringSwitch();
+    TestV7PresentingWithoutConfirm();
     TestV7PluginNeverAcked();
     TestV6PluginPairing();
     TestDecisionWithoutOwnerIgnoresState();

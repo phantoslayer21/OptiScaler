@@ -1353,6 +1353,7 @@ WrongGpuOverlay::Decision PluginApi::OverlayLayerVisibility()
 {
     const bool owner = _frameGenState.HasOwner();
     std::lock_guard<std::mutex> lock(_overlayMutex);
+    _overlayGate.NoteOverlayFrame(); // one call per overlay frame (MenuCommon::RenderMenu)
     return _overlayGate.Evaluate(owner, GetTickCount64());
 }
 

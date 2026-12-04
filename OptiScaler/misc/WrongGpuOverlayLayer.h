@@ -22,6 +22,10 @@ enum class Visibility : uint32_t
 
 // A Shown report counts for this long.
 constexpr uint64_t kShownFreshMs = 250;
+// ... and after that until this many overlay frames ran without a new one (the menu's render tick is an overlay frame).
+// WrongGPU confirms each layer right after drawing it, so a healthy presenter leaves at most 1 frame unconfirmed; a game
+// stall (a model switch, a shader compile) runs no frame at all, so the first frame after it is not a missed one.
+constexpr uint32_t kShownMissedFrames = 2;
 // One refusal line per reason, then at most one per this interval.
 constexpr uint64_t kRefusalLogIntervalMs = 5000;
 
@@ -65,7 +69,17 @@ class Gate
         if (visibility > static_cast<uint32_t>(Visibility::Hidden) && _reason.empty())
             _reason = "the plugin reported an unknown overlay state";
         if (_visibility == Visibility::Shown)
+        {
             _shownAt = nowMs;
+            _framesSinceShown = 0;
+        }
+    }
+
+    // Every overlay frame (the menu's render tick), before Evaluate.
+    void NoteOverlayFrame()
+    {
+        if (_framesSinceShown < UINT32_MAX)
+            ++_framesSinceShown;
     }
 
     // Every version 6 FG report of the owner (ReportFrameGeneration). A plugin before version 7 cannot draw the layer;
@@ -92,7 +106,11 @@ class Gate
             case Visibility::HostPresent:
                 return {};
             case Visibility::Shown:
-                if (_shownAt != 0 && nowMs >= _shownAt && nowMs - _shownAt <= kShownFreshMs)
+                // Fresh, or the frames since it are not yet a missed confirmation: the overlay runs again after a
+                // stall and the presenter confirms right after this frame (beta 2 RC4, live L8: a 352 ms model switch
+                // stall closed the open menu). A presenter that keeps presenting without confirming still closes it.
+                if (_shownAt != 0 && ((nowMs >= _shownAt && nowMs - _shownAt <= kShownFreshMs) ||
+                                      _framesSinceShown < kShownMissedFrames))
                     return {};
                 return { false, "the frame generation presenter has not confirmed in the last 250 ms that it shows "
                                 "OptiScaler's overlay" };
@@ -115,6 +133,7 @@ class Gate
     Visibility _visibility = Visibility::HostPresent;
     std::string _reason;
     uint64_t _shownAt = 0;
+    uint32_t _framesSinceShown = 0;
     bool _v6HardwareFlipQueue = false;
 };
 
