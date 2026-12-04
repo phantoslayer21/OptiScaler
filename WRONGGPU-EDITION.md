@@ -80,9 +80,9 @@ This branch is OptiScaler with a few changes for the WrongGPU upscaler. It is bu
    menu blur is off there (the layer has no game image to blur). `ReportOverlayVisibility` says who shows the layer:
    OptiScaler's own Present (`HostPresent`, the default), the plugin (`Shown`, repeated at least every 100 ms), or
    nobody (`Hidden`, with a reason). The menu opens and captures mouse, keyboard and cursor only while the layer is
-   visible (HostPresent, or Shown younger than 250 ms or with fewer than 2 overlay frames since it: a game stall such
-   as a model switch runs no overlay frame, so the first frame after it waits for the confirmation that follows it);
-   otherwise the menu key does not open it, an open menu closes,
+   visible (HostPresent, or Shown younger than 250 ms; an open menu also stays while fewer than 2 overlay frames of each
+   path, the plugin's layer and OptiScaler's own Present, ran since it: a game stall such as a model switch runs no
+   overlay frame, so the first frames after it wait for the confirmation that follows the layer frame); otherwise the menu key does not open it, an open menu closes,
    input is never blocked, and OptiScaler logs `menu: not opened, <reason>` (one line per reason, then at most one
    per 5 s). A plugin before version 7 never reports visibility: while its last generating FG status names the
    hardware flip queue (WrongGPU 0.7.0 RC builds send `Generating 4x, preset C, HWFQ`), the layer counts as not

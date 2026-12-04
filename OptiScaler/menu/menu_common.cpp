@@ -11038,7 +11038,7 @@ bool MenuCommon::RenderMenu()
     // WrongGPU edition, plugin interface 7: the menu opens and captures input only while the overlay layer is
     // visible to the player (an external FG presenter that shows the images itself may not show it).
     {
-        const auto overlay = PluginApi::OverlayLayerVisibility();
+        const auto overlay = PluginApi::OverlayLayerVisibility(_overlayLayerFrame);
         const auto tick = WrongGpuOverlay::ApplyMenuTick(_isVisible, inputMenu, overlay);
         if (tick.refused)
         {

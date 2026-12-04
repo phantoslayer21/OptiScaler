@@ -22,9 +22,13 @@ enum class Visibility : uint32_t
 
 // A Shown report counts for this long.
 constexpr uint64_t kShownFreshMs = 250;
-// ... and after that until this many overlay frames ran without a new one (the menu's render tick is an overlay frame).
-// WrongGPU confirms each layer right after drawing it, so a healthy presenter leaves at most 1 frame unconfirmed; a game
-// stall (a model switch, a shader compile) runs no frame at all, so the first frame after it is not a missed one.
+// ... and after that, to keep an open menu, until this many overlay frames of one path ran without a new one. The menu's
+// render tick is an overlay frame on two paths: the plugin's RenderOverlayLayer (layer frames) and OptiScaler's own
+// wrapped Present (host frames); a frame can run both, in either order, and the plugin confirms after its layer frame.
+// A healthy presenter leaves at most 1 frame of each path unconfirmed; a game stall (a model switch, a shader compile)
+// runs no frame at all, so the first frames after it are not missed ones. Each path counts on its own, so a presenter
+// that died while OptiScaler's Present keeps running still closes the menu (host frames), as does one that draws the
+// layer and never confirms it (layer frames). The menu key opens the menu only on a fresh confirmation.
 constexpr uint32_t kShownMissedFrames = 2;
 // One refusal line per reason, then at most one per this interval.
 constexpr uint64_t kRefusalLogIntervalMs = 5000;
@@ -32,7 +36,8 @@ constexpr uint64_t kRefusalLogIntervalMs = 5000;
 struct Decision
 {
     bool visible = true;
-    std::string reason; // why not, when !visible
+    std::string reason;   // why not, when !visible or !openable
+    bool openable = true; // the menu key may open the menu (false: an open menu stays, a closed one is not opened)
 };
 
 // A version 6 FG status (WrongGPU sends "Generating 4x, preset C, HWFQ") names the hardware flip queue.
@@ -71,15 +76,18 @@ class Gate
         if (_visibility == Visibility::Shown)
         {
             _shownAt = nowMs;
-            _framesSinceShown = 0;
+            _layerFramesSinceShown = 0;
+            _hostFramesSinceShown = 0;
         }
     }
 
-    // Every overlay frame (the menu's render tick), before Evaluate.
-    void NoteOverlayFrame()
+    // Every overlay frame (the menu's render tick), before Evaluate: layerFrame when it runs in the plugin's
+    // RenderOverlayLayer (MenuCommon::_overlayLayerFrame), else OptiScaler's own Present.
+    void NoteOverlayFrame(bool layerFrame)
     {
-        if (_framesSinceShown < UINT32_MAX)
-            ++_framesSinceShown;
+        uint32_t& frames = layerFrame ? _layerFramesSinceShown : _hostFramesSinceShown;
+        if (frames < UINT32_MAX)
+            ++frames;
     }
 
     // Every version 6 FG report of the owner (ReportFrameGeneration). A plugin before version 7 cannot draw the layer;
@@ -106,14 +114,19 @@ class Gate
             case Visibility::HostPresent:
                 return {};
             case Visibility::Shown:
-                // Fresh, or the frames since it are not yet a missed confirmation: the overlay runs again after a
-                // stall and the presenter confirms right after this frame (beta 2 RC4, live L8: a 352 ms model switch
-                // stall closed the open menu). A presenter that keeps presenting without confirming still closes it.
-                if (_shownAt != 0 && ((nowMs >= _shownAt && nowMs - _shownAt <= kShownFreshMs) ||
-                                      _framesSinceShown < kShownMissedFrames))
+            {
+                // Fresh: visible. Stale but neither path has missed a confirmation yet: the overlay runs again after a
+                // stall and the presenter confirms right after its layer frame (beta 2 RC4, live L8: a 352 ms model
+                // switch stall closed the open menu), so an open menu stays; the key does not open it on that.
+                static const char* const kStale = "the frame generation presenter has not confirmed in the last "
+                                                  "250 ms that it shows OptiScaler's overlay";
+                if (_shownAt != 0 && nowMs >= _shownAt && nowMs - _shownAt <= kShownFreshMs)
                     return {};
-                return { false, "the frame generation presenter has not confirmed in the last 250 ms that it shows "
-                                "OptiScaler's overlay" };
+                if (_shownAt != 0 && _layerFramesSinceShown < kShownMissedFrames &&
+                    _hostFramesSinceShown < kShownMissedFrames)
+                    return { true, kStale, false };
+                return { false, kStale };
+            }
             default:
                 return { false, _reason.empty() ? std::string("the frame generation presenter cannot show OptiScaler's "
                                                               "overlay")
@@ -133,7 +146,8 @@ class Gate
     Visibility _visibility = Visibility::HostPresent;
     std::string _reason;
     uint64_t _shownAt = 0;
-    uint32_t _framesSinceShown = 0;
+    uint32_t _layerFramesSinceShown = 0;
+    uint32_t _hostFramesSinceShown = 0;
     bool _v6HardwareFlipQueue = false;
 };
 
@@ -152,7 +166,7 @@ inline MenuTick ApplyMenuTick(bool visible, bool menuKey, const Decision& decisi
     {
         if (visible)
             return { false, false, false };
-        if (!decision.visible)
+        if (!decision.visible || !decision.openable)
             return { false, true, false };
         return { true, false, false };
     }

@@ -34,10 +34,11 @@ struct Menu
 
     void PressMenuKey() { keyLatched = true; }
 
-    // One overlay frame, as MenuCommon::RenderMenu runs it through PluginApi::OverlayLayerVisibility.
-    void Tick(Gate& gate, bool externalOwner, uint64_t now)
+    // One overlay frame, as MenuCommon::RenderMenu runs it through PluginApi::OverlayLayerVisibility: in the plugin's
+    // RenderOverlayLayer (layerFrame) or in OptiScaler's own wrapped Present.
+    void Tick(Gate& gate, bool externalOwner, uint64_t now, bool layerFrame = true)
     {
-        gate.NoteOverlayFrame();
+        gate.NoteOverlayFrame(layerFrame);
         const Decision d = gate.Evaluate(externalOwner, now);
         const MenuTick t = ApplyMenuTick(visible, keyLatched, d);
         keyLatched = false;
@@ -211,6 +212,140 @@ static void TestV7PresentingWithoutConfirm()
     CHECK(!m2.visible && m2.closes == 1);
 }
 
+// The menu tick on both paths in one game frame. WrongGPU's bridge submits the frame first (route, then its layer frame,
+// then Shown) and presents OptiScaler's swap chain after it, on the intervals it does not show itself
+// (fg_asi_transport.cpp PresentInterval: Submit, then the session's PresentInterval): layer, Shown, host. The review
+// (REVIEW.md P2 MUST 1) modelled host, layer, Shown; both must survive a stall.
+enum class Order
+{
+    LayerShownHost,
+    HostLayerShown,
+};
+
+static void Frame2(Gate& gate, Menu& menu, uint64_t now, bool confirm, Order order)
+{
+    if (order == Order::HostLayerShown)
+        menu.Tick(gate, true, now, false);
+    menu.Tick(gate, true, now, true);
+    if (confirm)
+        gate.Report(static_cast<uint32_t>(Visibility::Shown), nullptr, now);
+    if (order == Order::LayerShownHost)
+        menu.Tick(gate, true, now, false);
+}
+
+static void TestV7TwoTicksPerFrame()
+{
+    for (const Order order : { Order::LayerShownHost, Order::HostLayerShown })
+    {
+        Gate gate;
+        Menu menu;
+        gate.Report(static_cast<uint32_t>(Visibility::Shown), nullptr, 1000);
+        menu.PressMenuKey();
+        uint64_t t = 1016;
+        Frame2(gate, menu, t, true, order);
+        for (int i = 0; i < 30; ++i)
+            Frame2(gate, menu, t += 16, true, order);
+        CHECK(menu.visible && menu.closes == 0);
+        Frame2(gate, menu, t += 352, true, order); // the L8 model switch stall
+        std::printf("two ticks per frame (%s), after a 352 ms stall: visible=%d closes=%d\n",
+                    order == Order::HostLayerShown ? "host, layer, Shown" : "layer, Shown, host", menu.visible ? 1 : 0,
+                    menu.closes);
+        CHECK(menu.visible && menu.closes == 0);
+        Frame2(gate, menu, t += 2000, true, order); // a shader compile
+        CHECK(menu.visible && menu.closes == 0);
+
+        // the presenter draws the layer but no longer confirms: closed within 250 ms and a frame
+        const uint64_t last = t;
+        uint64_t closedAt = 0;
+        for (int i = 0; i < 40 && menu.visible; ++i)
+        {
+            Frame2(gate, menu, t += 16, false, order);
+            if (!menu.visible)
+                closedAt = t;
+        }
+        CHECK(!menu.visible && menu.closes == 1 && closedAt > last + kShownFreshMs &&
+              closedAt <= last + kShownFreshMs + 16);
+    }
+}
+
+static void TestV7DeadPresenterHostPresentRuns()
+{
+    // The presenter dies (no layer frame, no Shown) while the game still presents OptiScaler's swap chain: the open menu
+    // would be invisible and hold input, so the host frames close it within 250 ms and a frame.
+    Gate gate;
+    Menu menu;
+    gate.Report(static_cast<uint32_t>(Visibility::Shown), nullptr, 1000);
+    menu.PressMenuKey();
+    uint64_t t = 1016;
+    for (int i = 0; i < 10; ++i, t += 16)
+        Frame2(gate, menu, t, true, Order::LayerShownHost);
+    CHECK(menu.visible);
+    const uint64_t last = t - 16;
+    uint64_t closedAt = 0;
+    for (int i = 0; i < 40 && menu.visible; ++i, t += 16)
+    {
+        menu.Tick(gate, true, t, false);
+        if (!menu.visible)
+            closedAt = t;
+    }
+    std::printf("presenter died, host Present runs: closed %llu ms after the last confirmation\n",
+                static_cast<unsigned long long>(closedAt - last));
+    CHECK(!menu.visible && menu.closes == 1 && closedAt > last + kShownFreshMs &&
+          closedAt <= last + kShownFreshMs + 16);
+    // and after a stall with only host frames: the first host frame waits, the second closes
+    Gate g2;
+    Menu m2;
+    g2.Report(static_cast<uint32_t>(Visibility::Shown), nullptr, 5000);
+    m2.PressMenuKey();
+    m2.Tick(g2, true, 5001);
+    CHECK(m2.visible);
+    m2.Tick(g2, true, 5400, false);
+    CHECK(m2.visible);
+    m2.Tick(g2, true, 5416, false);
+    CHECK(!m2.visible && m2.closes == 1);
+}
+
+static void TestV7HiddenWhileOpenThenShown()
+{
+    // An HWFQ retry (P1) starts a new session: WrongGPU reports Hidden ("starting its overlay layer") until its first
+    // layer is confirmed. The open menu closes at once and the key is refused; Shown lets the key open it again.
+    Gate gate;
+    Menu menu;
+    gate.Report(static_cast<uint32_t>(Visibility::Shown), nullptr, 1000);
+    menu.PressMenuKey();
+    Frame(gate, menu, 1016, true);
+    CHECK(menu.visible);
+    gate.Report(static_cast<uint32_t>(Visibility::Hidden), "WrongGPU HWFQ is starting its overlay layer", 1030);
+    menu.Tick(gate, true, 1032);
+    CHECK(!menu.visible && menu.closes == 1 && menu.logLines == 1);
+    menu.PressMenuKey();
+    menu.Tick(gate, true, 1048);
+    CHECK(!menu.visible && menu.refusals == 1);
+    gate.Report(static_cast<uint32_t>(Visibility::Shown), nullptr, 1060);
+    menu.PressMenuKey();
+    Frame(gate, menu, 1064, true);
+    CHECK(menu.visible);
+}
+
+static void TestV7MenuKeyDuringStall()
+{
+    // REVIEW.md P2 NIT 1: the key latched during a stall does not open the menu on a stale confirmation (the presenter
+    // may have died in the stall); an open menu only stays on one. The next press after a fresh Shown opens it.
+    Gate gate;
+    Menu menu;
+    uint64_t t = 1000;
+    for (int i = 0; i < 10; ++i, t += 16)
+        Frame(gate, menu, t, true);
+    CHECK(!menu.visible);
+    t += 400;
+    menu.PressMenuKey();
+    Frame(gate, menu, t, true);
+    CHECK(!menu.visible && menu.refusals == 1);
+    menu.PressMenuKey();
+    Frame(gate, menu, t += 16, true);
+    CHECK(menu.visible && menu.refusals == 1);
+}
+
 static void TestV7PluginNeverAcked()
 {
     // A version 7 plugin that reported Shown never (the first tick of an HWFQ session): refused.
@@ -278,6 +413,10 @@ int main()
     TestV7PluginShownAck();
     TestV7StallDuringSwitch();
     TestV7PresentingWithoutConfirm();
+    TestV7TwoTicksPerFrame();
+    TestV7DeadPresenterHostPresentRuns();
+    TestV7HiddenWhileOpenThenShown();
+    TestV7MenuKeyDuringStall();
     TestV7PluginNeverAcked();
     TestV6PluginPairing();
     TestDecisionWithoutOwnerIgnoresState();
